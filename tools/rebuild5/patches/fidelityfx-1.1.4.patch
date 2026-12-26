@@ -1,0 +1,388 @@
+diff --git a/sdk/src/backends/vk/ffx_vk.cpp b/sdk/src/backends/vk/ffx_vk.cpp
+--- a/sdk/src/backends/vk/ffx_vk.cpp
++++ b/sdk/src/backends/vk/ffx_vk.cpp
+@@ -1,3 +1,25 @@
++#include <vulkan/vulkan.h>
++static PFN_vkEnumerateDeviceExtensionProperties amd_vkEnumerateDeviceExtensionProperties;
++static PFN_vkGetPhysicalDeviceFeatures amd_vkGetPhysicalDeviceFeatures;
++static PFN_vkGetPhysicalDeviceFeatures2 amd_vkGetPhysicalDeviceFeatures2;
++static PFN_vkGetPhysicalDeviceMemoryProperties amd_vkGetPhysicalDeviceMemoryProperties;
++static PFN_vkGetPhysicalDeviceProperties amd_vkGetPhysicalDeviceProperties;
++static PFN_vkGetPhysicalDeviceProperties2 amd_vkGetPhysicalDeviceProperties2;
++static PFN_vkGetDeviceProcAddr amd_vkGetDeviceProcAddr;
++static PFN_vkCreateBuffer amd_vkCreateBuffer;
++extern "C" bool amdBindDriver(VkInstance instance, VkDevice device, PFN_vkGetInstanceProcAddr lookup) {
++if (!instance || !device || !lookup) return false;
++amd_vkEnumerateDeviceExtensionProperties=reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(lookup(instance,"vkEnumerateDeviceExtensionProperties")); if(!amd_vkEnumerateDeviceExtensionProperties) return false;
++amd_vkGetPhysicalDeviceFeatures=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(lookup(instance,"vkGetPhysicalDeviceFeatures")); if(!amd_vkGetPhysicalDeviceFeatures) return false;
++amd_vkGetPhysicalDeviceFeatures2=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(lookup(instance,"vkGetPhysicalDeviceFeatures2")); if(!amd_vkGetPhysicalDeviceFeatures2) return false;
++amd_vkGetPhysicalDeviceMemoryProperties=reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(lookup(instance,"vkGetPhysicalDeviceMemoryProperties")); if(!amd_vkGetPhysicalDeviceMemoryProperties) return false;
++amd_vkGetPhysicalDeviceProperties=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(lookup(instance,"vkGetPhysicalDeviceProperties")); if(!amd_vkGetPhysicalDeviceProperties) return false;
++amd_vkGetPhysicalDeviceProperties2=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(lookup(instance,"vkGetPhysicalDeviceProperties2")); if(!amd_vkGetPhysicalDeviceProperties2) return false;
++amd_vkGetDeviceProcAddr=reinterpret_cast<PFN_vkGetDeviceProcAddr>(lookup(instance,"vkGetDeviceProcAddr")); if(!amd_vkGetDeviceProcAddr) return false;
++amd_vkCreateBuffer=reinterpret_cast<PFN_vkCreateBuffer>(amd_vkGetDeviceProcAddr(device,"vkCreateBuffer")); if(!amd_vkCreateBuffer) return false;
++return true;
++}
++#include <cstdio>
+ // This file is part of the FidelityFX SDK.
+ //
+ // Copyright (C) 2024 Advanced Micro Devices, Inc.
+@@ -277,7 +299,7 @@
+     uint32_t numExtensions = 0;
+ 
+     if (physicalDevice)
+-        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &numExtensions, nullptr);
++        amd_vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &numExtensions, nullptr);
+ 
+     uint32_t extensionPropArraySize = sizeof(VkExtensionProperties) * numExtensions;
+     uint32_t gpuJobDescArraySize = FFX_ALIGN_UP(maxContexts * FFX_MAX_GPU_JOBS * sizeof(FfxGpuJobDescription), sizeof(uint32_t));
+@@ -287,7 +309,7 @@
+     uint32_t resourceArraySize = FFX_ALIGN_UP(maxContexts * FFX_MAX_RESOURCE_COUNT * sizeof(BackendContext_VK::Resource), sizeof(uint32_t));
+     uint32_t contextArraySize = FFX_ALIGN_UP(maxContexts * sizeof(BackendContext_VK::EffectContext), sizeof(uint32_t));
+     
+-    return FFX_ALIGN_UP(sizeof(BackendContext_VK) + extensionPropArraySize + gpuJobDescArraySize + resourceViewArraySize + stagingRingBufferArraySize +
++    return FFX_ALIGN_UP(alignof(BackendContext_VK::EffectContext) - 1 + sizeof(BackendContext_VK) + extensionPropArraySize + gpuJobDescArraySize + resourceViewArraySize + stagingRingBufferArraySize +
+                             pipelineArraySize + resourceArraySize + contextArraySize,
+                         sizeof(uint64_t));
+ }
+@@ -341,7 +363,7 @@
+     backendInterface->fpBreadcrumbsWrite = BreadcrumbsWriteVK;
+     backendInterface->fpBreadcrumbsPrintDeviceInfo = BreadcrumbsPrintDeviceInfoVK;
+     backendInterface->fpRegisterConstantBufferAllocator = RegisterConstantBufferAllocatorVK;
+-    backendInterface->fpSwapChainConfigureFrameGeneration = ffxSetFrameGenerationConfigToSwapchainVK;
++    backendInterface->fpSwapChainConfigureFrameGeneration = [](FfxFrameGenerationConfig const*) -> FfxErrorCode { return FFX_ERROR_INVALID_ARGUMENT; };
+ 
+     // Memory assignments
+     backendInterface->scratchBuffer = scratchBuffer;
+@@ -399,7 +421,7 @@
+     FFX_ASSERT(NULL != physicalDevice);
+ 
+     VkPhysicalDeviceMemoryProperties memProperties;
+-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
++    amd_vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+ 
+     uint32_t bestCandidate = UINT32_MAX;
+ 
+@@ -1120,14 +1142,13 @@
+ void ConvertUTF8ToUTF16(const char* inputName, wchar_t* outputBuffer, size_t outputLen)
+ {
+     memset(outputBuffer, 0, outputLen * sizeof(wchar_t));
+-    std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> converter;
+-    wcscpy_s(outputBuffer, outputLen, converter.from_bytes(inputName).c_str());
++
++    for(size_t i=0; i+1<outputLen && inputName[i]; ++i) outputBuffer[i]=(unsigned char)inputName[i];
+ }
+ void ConvertUTF16ToUTF8(const wchar_t* inputName, char* outputBuffer, size_t outputLen)
+ {
+-    memset(outputBuffer, 0, outputLen * sizeof(char));
+-    std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> converter;
+-    strcpy_s(outputBuffer, outputLen, converter.to_bytes(inputName).c_str());
++    memset(outputBuffer,0,outputLen);
++    for(size_t i=0; i+1<outputLen && inputName[i]; ++i) outputBuffer[i]=inputName[i]<128?char(inputName[i]):'?';
+ }
+ #endif  // _WIN32
+ 
+@@ -1257,7 +1278,7 @@
+ 
+         // get alignment
+         VkPhysicalDeviceProperties physicalDeviceProperties = {};
+-        vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
++        amd_vkGetPhysicalDeviceProperties(physicalDevice, &physicalDeviceProperties);
+         uniformBufferAlignment = physicalDeviceProperties.limits.minUniformBufferOffsetAlignment;
+ 
+         uniformBufferSize = FFX_ALIGN_UP(FFX_BUFFER_SIZE, uniformBufferAlignment) * maxEffectContexts * FFX_MAX_PASS_COUNT * FFX_MAX_QUEUED_FRAMES;
+@@ -1441,7 +1462,7 @@
+         }
+ 
+         // Map context array
+-        backendContext->pEffectContexts = (BackendContext_VK::EffectContext*)pMem;
++        pMem = (uint8_t*)FFX_ALIGN_UP((uintptr_t)pMem, (uintptr_t)alignof(BackendContext_VK::EffectContext)); backendContext->pEffectContexts = (BackendContext_VK::EffectContext*)pMem;
+         memset(backendContext->pEffectContexts, 0, contextArraySize);
+         pMem += contextArraySize;
+ 
+@@ -1450,9 +1471,10 @@
+ 
+         // if vkGetDeviceProcAddr is NULL, use the one from the vulkan header
+         if (vkDeviceContext->vkDeviceProcAddr == NULL)
+-            vkDeviceContext->vkDeviceProcAddr = vkGetDeviceProcAddr;
++            vkDeviceContext->vkDeviceProcAddr = amd_vkGetDeviceProcAddr;
+ 
+         if (vkDeviceContext->vkDevice != VK_NULL_HANDLE) {
++    std::printf("AMD init L1456\n");
+             backendContext->device = vkDeviceContext->vkDevice;
+         }
+ 
+@@ -1512,8 +1534,10 @@
+ 
+         // enumerate all the device extensions
+         backendContext->numDeviceExtensions = 0;
+-        vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, nullptr);
+-        vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, backendContext->extensionProperties);
++    std::printf("AMD init L1515\n");
++        amd_vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, nullptr);
++    std::printf("AMD init L1516\n");
++        amd_vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, backendContext->extensionProperties);
+ 
+         // create a global descriptor pool to hold all descriptors we'll need
+         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
+@@ -1533,6 +1557,7 @@
+         descriptorPoolCreateInfo.pPoolSizes = poolSizes;
+         descriptorPoolCreateInfo.maxSets = backendContext->maxEffectContexts * FFX_MAX_PASS_COUNT * MAX_PIPELINE_USAGE_PER_FRAME * FFX_MAX_QUEUED_FRAMES;
+ 
++    std::printf("AMD init L1536\n");
+         if (backendContext->vkFunctionTable.vkCreateDescriptorPool(backendContext->device, &descriptorPoolCreateInfo, nullptr, &backendContext->descriptorPool) != VK_SUCCESS) {
+             return FFX_ERROR_BACKEND_API_ERROR;
+         }
+@@ -1544,7 +1569,7 @@
+         {
+             // get alignment
+             VkPhysicalDeviceProperties physicalDeviceProperties = {};
+-            vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &physicalDeviceProperties);
++            amd_vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &physicalDeviceProperties);
+             backendContext->uniformBufferAlignment = physicalDeviceProperties.limits.minUniformBufferOffsetAlignment;
+ 
+             backendContext->uniformBufferSize =
+@@ -1556,6 +1581,7 @@
+             bufferInfo.usage              = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+             bufferInfo.sharingMode        = VK_SHARING_MODE_EXCLUSIVE;
+ 
++    std::printf("AMD init L1559\n");
+             if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendContext->uniformBuffer) != VK_SUCCESS)
+             {
+                 return FFX_ERROR_BACKEND_API_ERROR;
+@@ -1635,12 +1661,14 @@
+             bufferInfo.pQueueFamilyIndices = nullptr;
+ 
+             VkBuffer testBuffer = VK_NULL_HANDLE;
+-            if (vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &testBuffer) != VK_SUCCESS)
++    std::printf("AMD init L1638\n");
++            if (amd_vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &testBuffer) != VK_SUCCESS)
+             {
+                 FFX_ASSERT_FAIL("Cannot create test Breadcrumbs buffer to find memory requirements!");
+                 return FFX_ERROR_BACKEND_API_ERROR;
+             }
+ 
++    std::printf("AMD init L1644\n");
+             uint32_t memoryTypeBits = 0;
+             /// Enable usage of dedicated memory for Breadcrumbs buffers only when is required by the implementation
+             if (devCaps.dedicatedAllocationSupported)
+@@ -1660,6 +1688,7 @@
+                 memoryReq2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+                 memoryReq2.pNext = &dedicatedMemoryReq;
+ 
++    std::printf("AMD init L1663\n");
+                 backendContext->vkFunctionTable.vkGetBufferMemoryRequirements2KHR(backendContext->device, &bufferReq, &memoryReq2);
+                 if (dedicatedMemoryReq.requiresDedicatedAllocation)
+                     backendContext->breadcrumbsFlags |= BackendContext_VK::BREADCRUMBS_DEDICATED_MEMORY_ENABLED;
+@@ -1672,10 +1701,12 @@
+                 memoryTypeBits = memoryReq.memoryTypeBits;
+             }
+             backendContext->vkFunctionTable.vkDestroyBuffer(backendContext->device, testBuffer, nullptr);
++    std::printf("AMD init L1675\n");
+ 
+             // Find proper memory index for created buffers
+             VkPhysicalDeviceMemoryProperties memoryProps = {};
+-            vkGetPhysicalDeviceMemoryProperties(backendContext->physicalDevice, &memoryProps);
++    std::printf("AMD init L1678\n");
++            amd_vkGetPhysicalDeviceMemoryProperties(backendContext->physicalDevice, &memoryProps);
+ 
+             const VkMemoryPropertyFlags requiredMemoryFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+             VkMemoryPropertyFlags preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+@@ -1683,6 +1714,7 @@
+             if (devCaps.deviceCoherentMemorySupported)
+                 preferredFlags |= VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+ 
++    std::printf("AMD init L1686\n");
+             backendContext->breadcrumbsMemoryIndex = UINT32_MAX;
+             uint32_t memoryCost = UINT32_MAX;
+             for (uint32_t i = 0, memoryBit = 1; i < memoryProps.memoryTypeCount; ++i, memoryBit <<= 1)
+@@ -1704,6 +1736,7 @@
+                 }
+             }
+ 
++    std::printf("AMD init L1707\n");
+             if (backendContext->breadcrumbsMemoryIndex == UINT32_MAX)
+             {
+                 FFX_ASSERT_FAIL("No memory that satisfies requirements requested by Breadcrumbs buffer type!");
+@@ -1743,7 +1776,8 @@
+             effectContext.nextPipelineLayout = (i * FFX_MAX_PASS_COUNT);
+             effectContext.frameIndex = 0;
+ 
+-            if (bindlessConfig)
++    std::printf("AMD init L1746\n");
++            std::printf("AMD bindless %p context %p id %u\n",(void*)bindlessConfig,(void*)&effectContext,i); if (bindlessConfig)
+             {
+                 effectContext.bindlessTextureSrvHeapStart = backendContext->bindlessBase;
+                 effectContext.bindlessTextureSrvHeapSize  = bindlessConfig->maxTextureSrvs;
+@@ -1797,6 +1831,7 @@
+                 descriptorPoolCreateInfo.pPoolSizes    = poolSizes;
+                 descriptorPoolCreateInfo.maxSets       = poolSizeCount;
+ 
++    std::printf("AMD init L1800\n");
+                 if (backendContext->vkFunctionTable.vkCreateDescriptorPool(
+                         backendContext->device, &descriptorPoolCreateInfo, nullptr, &effectContext.bindlessDescriptorPool) != VK_SUCCESS)
+                 {
+@@ -1954,6 +1989,7 @@
+             }
+             else
+             {
++    std::printf("AMD init L1957\n");
+                 effectContext.bindlessTextureSrvHeapStart = 0;
+                 effectContext.bindlessTextureSrvHeapSize  = 0;
+                 effectContext.bindlessBufferSrvHeapSize   = 0;
+@@ -1961,11 +1997,13 @@
+                 effectContext.bindlessTextureUavHeapSize  = 0;
+                 effectContext.bindlessBufferUavHeapSize   = 0;
+             }   
++    std::printf("AMD init L1964\n");
+ 
+             break;
+         }
+     }
+ 
++    std::printf("AMD init L1969\n");
+     return FFX_OK;
+ }
+ 
+@@ -2000,7 +2038,7 @@
+             VkPhysicalDeviceProperties2 deviceProperties2 = {};
+             deviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+             deviceProperties2.pNext = &subgroupSizeControlProperties;
+-            vkGetPhysicalDeviceProperties2(context->physicalDevice, &deviceProperties2);
++            amd_vkGetPhysicalDeviceProperties2(context->physicalDevice, &deviceProperties2);
+ 
+             deviceCapabilities->waveLaneCountMin = subgroupSizeControlProperties.minSubgroupSize;
+             deviceCapabilities->waveLaneCountMax = subgroupSizeControlProperties.maxSubgroupSize;
+@@ -2015,7 +2053,7 @@
+             physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+             physicalDeviceFeatures2.pNext = &shaderFloat18Int8Features;
+ 
+-            vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
++            amd_vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
+ 
+             deviceCapabilities->fp16Supported = (bool)shaderFloat18Int8Features.shaderFloat16;
+         }
+@@ -2029,7 +2067,7 @@
+             physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+             physicalDeviceFeatures2.pNext = &accelerationStructureFeatures;
+ 
+-            vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
++            amd_vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
+ 
+             deviceCapabilities->raytracingSupported = (bool)accelerationStructureFeatures.accelerationStructure;
+         }
+@@ -2043,7 +2081,7 @@
+             physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+             physicalDeviceFeatures2.pNext = &coherentMemoryFeatures;
+ 
+-            vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
++            amd_vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
+ 
+             deviceCapabilities->deviceCoherentMemorySupported = (bool)coherentMemoryFeatures.deviceCoherentMemory;
+         }
+@@ -2067,7 +2105,7 @@
+             physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+             physicalDeviceFeatures2.pNext = &synchronizationFeatures;
+ 
+-            vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
++            amd_vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
+ 
+             deviceCapabilities->extendedSynchronizationSupported = (bool)synchronizationFeatures.synchronization2;
+         }
+@@ -2081,7 +2119,7 @@
+             physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+             physicalDeviceFeatures2.pNext = &descriptorIndexingFeatures;
+ 
+-            vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
++            amd_vkGetPhysicalDeviceFeatures2(context->physicalDevice, &physicalDeviceFeatures2);
+ 
+             deviceCapabilities->shaderStorageBufferArrayNonUniformIndexing = (bool)descriptorIndexingFeatures.shaderStorageBufferArrayNonUniformIndexing;
+         }
+@@ -2264,6 +2302,7 @@
+         if (resourceState == FFX_RESOURCE_STATE_COPY_DEST)
+             bufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ 
++    std::printf("AMD init L2267\n");
+         if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, NULL, &backendResource->bufferResource) != VK_SUCCESS) {
+             return FFX_ERROR_BACKEND_API_ERROR;
+         }
+@@ -3639,6 +3678,7 @@
+     pipelineCreateInfo.layout = pPipelineLayout->pipelineLayout;
+ 
+     VkPipeline computePipeline = VK_NULL_HANDLE;
++    std::printf("AMD init L3642\n");
+     if (backendContext->vkFunctionTable.vkCreateComputePipelines(backendContext->device, nullptr, 1, &pipelineCreateInfo, nullptr, &computePipeline) != VK_SUCCESS) {
+         return FFX_ERROR_BACKEND_API_ERROR;
+     }
+@@ -3752,6 +3792,16 @@
+     for (uint32_t currentPipelineUavIndex = 0; currentPipelineUavIndex < job->computeJobDescriptor.pipeline.uavTextureCount; ++currentPipelineUavIndex)
+     {
+         FfxTextureUAV& textureUAV = job->computeJobDescriptor.uavTextures[currentPipelineUavIndex];
++        static unsigned traced=0;
++        if(traced++<0){
++          auto &j=job->computeJobDescriptor;
++          auto &b=j.pipeline.uavTextureBindings[currentPipelineUavIndex];
++          auto id=textureUAV.resource.internalIndex;
++          char name[128]={}; ConvertUTF16ToUTF8(b.name,name,128);
++          auto *w=(j.pipeline.constCount && j.cbs[0].data)?(const unsigned*)j.cbs[0].data:nullptr;
++          printf("BIND %s id %u slot %u tex %p groups %u %u cb %u %u %u\n",name,id,b.slotIndex,(void*)backendContext->pResources[id].imageResource,j.dimensions[0],j.dimensions[1],j.pipeline.constCount,w?w[0]:0,w?w[1]:0);
++        }
++
+ 
+         // continue if this is a null resource.
+         if (job->computeJobDescriptor.uavTextures[currentPipelineUavIndex].resource.internalIndex == 0)
+@@ -4237,6 +4287,7 @@
+     bufferInfo.pQueueFamilyIndices = nullptr;
+ 
+     VkBuffer buffer = VK_NULL_HANDLE;
++    std::printf("AMD init L4240\n");
+     if (backendContext->vkFunctionTable.vkCreateBuffer(backendContext->device, &bufferInfo, nullptr, &buffer) == VK_SUCCESS)
+     {
+         VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr };
+@@ -4349,8 +4400,8 @@
+ 
+     VkPhysicalDeviceProperties devProps = {};
+     VkPhysicalDeviceFeatures devFeatures = {};
+-    vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &devProps);
+-    vkGetPhysicalDeviceFeatures(backendContext->physicalDevice, &devFeatures);
++    amd_vkGetPhysicalDeviceProperties(backendContext->physicalDevice, &devProps);
++    amd_vkGetPhysicalDeviceFeatures(backendContext->physicalDevice, &devFeatures);
+ 
+     FFX_BREADCRUMBS_APPEND_STRING(buff, buffSize, "[VkPhysicalDeviceProperties]\n" FFX_BREADCRUMBS_PRINTING_INDENT "apiVersion: ");
+     FFX_BREADCRUMBS_APPEND_UINT(buff, buffSize, VK_API_VERSION_MAJOR(devProps.apiVersion));
+diff --git a/sdk/src/components/opticalflow/ffx_opticalflow.cpp b/sdk/src/components/opticalflow/ffx_opticalflow.cpp
+--- a/sdk/src/components/opticalflow/ffx_opticalflow.cpp
++++ b/sdk/src/components/opticalflow/ffx_opticalflow.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // This file is part of the FidelityFX SDK.
+ //
+ // Copyright (C) 2024 Advanced Micro Devices, Inc.
+@@ -280,9 +281,11 @@
+     FfxVersionNumber version = context->contextDescription.backendInterface.fpGetSDKVersion(&context->contextDescription.backendInterface);
+     FFX_RETURN_ON_ERROR(version == FFX_SDK_MAKE_VERSION(1, 1, 4), FFX_ERROR_INVALID_VERSION);
+ 
++    std::printf("AMD init L283\n");
+     errorCode = context->contextDescription.backendInterface.fpCreateBackendContext(&context->contextDescription.backendInterface, FFX_EFFECT_OPTICALFLOW, nullptr, &context->effectContextId);
+     FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
+ 
++    std::printf("AMD init L286\n");
+     errorCode = context->contextDescription.backendInterface.fpGetDeviceCapabilities(&context->contextDescription.backendInterface, &context->deviceCapabilities);
+     FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
+ 
+@@ -433,6 +436,7 @@
+ 
+     {
+         context->refreshPipelineStates = false;
++    std::printf("AMD init L436\n");
+         errorCode = createPipelineStates(context);
+         FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
+     }
+@@ -539,6 +543,7 @@
+ 
+         context->refreshPipelineStates = false;
+ 
++    std::printf("AMD init L542\n");
+         const FfxErrorCode errorCode = createPipelineStates(context);
+         FFX_RETURN_ON_ERROR(errorCode == FFX_OK, errorCode);
+     }

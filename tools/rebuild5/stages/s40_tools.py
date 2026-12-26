@@ -8,9 +8,9 @@ import common
 import parts
 from common import Problem
 
+MESON_NINJA = ('1.12.1', '1.13.2')
 NAME = 'Check the compiler, the PS5 SDK and the other tools'
-OPTIONS = ('variant', 'libraries', 'package', 'deps', 'dxvk', 'vkd3d', 'base_tree', 'fsr_sdk', 'python')
-WHO = {'bundle': 'should have come with this tool', 'you': 'you install it yourself', 'built': 'made by a build of the libraries'}
+OPTIONS = ('package', 'deps', 'python')
 
 
 def report(cfg):
@@ -26,20 +26,7 @@ def outputs(cfg):
 
 
 def about(tool):
-    return f'Purpose: {tool.what}. Source: {tool.origin}. Licence: {tool.licence}. How to get it: {WHO[tool.who]}'
-
-
-def expected(cfg, tool):
-    """The files that have to be there now. With libraries = "build", s47 makes or copies some later (its own check looks at them)."""
-    if cfg.libraries != 'build':
-        return tool.files
-    later, files = parts.built_tree(cfg), []
-    for file in tool.files:
-        if not common.inside(file, later):
-            files.append(file)
-        elif tool.who != 'built':                   # s47 copies it from base_tree
-            files.append(cfg.base_tree / file.relative_to(later))
-    return files
+    return f'Purpose: {tool.what}. Source: {tool.origin}. Licence: {tool.licence}. You install it yourself: README.md says how'
 
 
 def look(cfg):
@@ -49,10 +36,10 @@ def look(cfg):
     except Problem as error:
         return [str(error)]
     found = []
-    for tool in parts.tools(cfg):
+    for tool in parts.installed(cfg):
         if not tool.files:
             found.append(f'{tool.name}: "{tool.key}" is not set in {cfg.file.name}. {about(tool)}')
-        missing = [f for f in expected(cfg, tool) if not f.exists()]
+        missing = [f for f in tool.files if not f.exists()]
         if missing:
             more = f' (and {len(missing) - 1} more)' if len(missing) > 1 else ''
             found.append(f'{tool.name}: {missing[0]}{more} is missing. {about(tool)}')
@@ -74,6 +61,17 @@ def versions(cfg):
             bad.append(f'Python is {python}; 3.12 or later is needed')
     except Problem as error:
         bad.append(f'Python with the module Pillow is needed (it draws the letters of the overlay): {error}')
+    code = 'import mesonbuild.coredata as m, ninja; print(m.version, ninja.__version__)'
+    try:
+        facts['meson'], facts['ninja'] = common.output_of([cfg.python, '-c', code]).split()
+        if (facts['meson'], facts['ninja']) != MESON_NINJA:
+            bad.append(f'warning: Meson {facts["meson"]} and Ninja {facts["ninja"]} are not the tried ones, {MESON_NINJA[0]} and {MESON_NINJA[1]}')
+    except Problem as error:
+        bad.append(f'Python with the modules meson and ninja is needed (they build DXVK): python -m pip install meson=={MESON_NINJA[0]} ninja=={MESON_NINJA[1]} ({error})')
+    try:
+        facts['git'] = common.output_of([cfg.git, '--version']).strip()
+    except Problem as error:
+        bad.append(f'Git is needed: {error}')
     facts['python of this tool'] = sys.version.split()[0]
     revision = (parts.vulkan(cfg) / 'REVISION').read_text().split()[0]
     facts['PS5_Vulkan'] = revision
@@ -99,7 +97,7 @@ def run(cfg, log):
         log('missing: ' + text)
     if problems:
         raise Problem(f'{len(problems)} tools are missing or not complete')
-    for tool in parts.tools(cfg):
+    for tool in parts.installed(cfg):
         log(f'found: {tool.name} ({tool.licence})')
     if cfg.dry_run:
         log('would compare versions and hashes, and write ' + str(report(cfg)))

@@ -7,9 +7,9 @@
  * end of the renderer's init: the game waits in its first call to the renderer, nothing else runs, and the picture is
  * a progress bar. OPTIONS goes on with the game at once; the rest is offered again at the next start.
  *
- * What stays is the translation cache's and the driver's files; later starts make nothing here. The objects are the
- * prewarm's, which the game takes in this run: releasing them would give little back, as DXVK keeps a shader's library
- * until the device goes (about 60 KB each, this one run only).
+ * What stays is the translation cache's and the driver's files; later starts make nothing here. The game goes on in the
+ * process that made them, where DXVK keeps each shader's library until the device goes (some 400 MB in all).
+ * SSBU_PREPARE_RESTART=1 asks the system to start the game again instead: not shown to work on the console.
  *
  * "<cache dir>-prepared.bin" has the list's identity (pack and index), what is done, and the size the two caches had: a
  * new pack, or caches that were emptied since, start it again. SSBU_PREPARE=0: never; 2: all of it again. */
@@ -19,10 +19,11 @@
 #define PREPARE_STUCK_MS 60000     /* no shader finished for so long: the game goes on */
 #define PREPARE_SKIP (1ull << 10)  /* (NpadButton PLUS: OPTIONS) */
 #define PREPARE_THREADS_MAX 16
-typedef struct { char magic[8]; u32 version, count; u64 key, translated, driver; u32 done, zero; } PrepareMark;
+typedef struct { char magic[8]; u32 version, count; u64 key, translated, driver; u32 done, settled; } PrepareMark;   /* (settled: its end line is in a log that stays) */
 static u8 *prepare_bits;           /* (bit n: the list's n-th is made) */
 static volatile LONG prepare_next, prepare_done, prepare_stop, prepare_running;
 static volatile LONG64 prepare_weight;
+static u32 prepare_settled;
 
 static u64 prepare_cost(u32 program) {   /* (the driver's time goes by a program's size) */
     u32 bytes = scene_programs[program].bytes;
@@ -91,24 +92,28 @@ static int prepare_load(u64 key) {
         u64 translated = prepare_translated(), driver = prepare_driver();
         if (memcmp(m.magic, "SSBUPREP", 8) || m.version != 1 || m.count != scene_nprepare || m.key != key) why = "another list";
         else if (translated < m.translated / 2 || driver < m.driver / 2) why = "the caches were emptied";
-        else memcpy(prepare_bits, all + sizeof m, bytes);
+        else {
+            memcpy(prepare_bits, all + sizeof m, bytes);
+            prepare_settled = m.settled;
+        }
     }
     free(all);
     if (why) fprintf(stderr, "[prepare] nothing kept: %s\n", why);
     return !why;
 }
-static void prepare_save(u64 key) {
+static int prepare_save(u64 key) {
     char path[1100], pending[1110];
     prepare_path(path, sizeof path);
     snprintf(pending, sizeof pending, "%s.tmp", path);
     u32 bytes = (scene_nprepare + 7) / 8;
-    PrepareMark m = {{'S', 'S', 'B', 'U', 'P', 'R', 'E', 'P'}, 1, scene_nprepare, key, prepare_translated(), prepare_driver(), (u32)prepare_done, 0};
+    PrepareMark m = {{'S', 'S', 'B', 'U', 'P', 'R', 'E', 'P'}, 1, scene_nprepare, key, prepare_translated(), prepare_driver(), (u32)prepare_done, prepare_settled};
     FILE *f = fopen(pending, "wb");
     int ok = f && fwrite(&m, 1, sizeof m, f) == sizeof m && fwrite(prepare_bits, 1, bytes, f) == bytes;
     if (f && fclose(f)) ok = 0;
     if (ok) ok = MoveFileExA(pending, path, 1 /* MOVEFILE_REPLACE_EXISTING */) != 0;
     static int told;
     if (!ok && !told++) fprintf(stderr, "[prepare] cannot write %s: errno %d\n", path, errno);
+    return ok;
 }
 
 /* The bar on a black picture. */
@@ -143,6 +148,22 @@ static u64 prepare_buttons(void) {
     return all;
 }
 
+/* The end line of a preparation, for the log of the start after it (a restart begins the log anew). */
+static void prepare_note(const char *text) {
+    char path[1100], line[400];
+    snprintf(path, sizeof path, "%s-prepared.txt", cache_dir());
+    FILE *f = fopen(path, text ? "wb" : "rb");
+    if (!f) return;
+    if (text) fwrite(text, 1, strlen(text), f);
+    else {
+        size_t n = fread(line, 1, sizeof line - 1, f);
+        line[n] = 0;
+        fprintf(stderr, "[prepare] the last one: %s\n", line);
+    }
+    fclose(f);
+}
+void settings_restart(void);   /* hle_settings.c */
+
 /* (the end of init) */
 static void prepare_run(void) {
     if (scene_open_done <= 0 || !scene_nprepare) return;
@@ -158,8 +179,17 @@ static void prepare_run(void) {
         if (prepare_has(n)) before++;
         else weight += prepare_cost(scene_prepare[n]);
     }
-    if (before == scene_nprepare) { fprintf(stderr, "[prepare] done at an earlier start: %u shaders\n", before); return; }
     prepare_done = (LONG)before;
+    if (before == scene_nprepare) {
+        fprintf(stderr, "[prepare] done at an earlier start: %u shaders\n", before);
+        if (!prepare_settled) {   /* (the first start after one that ended with a restart) */
+            prepare_note(NULL);
+            prepare_settled = 1;
+            prepare_save(key);
+        }
+        return;
+    }
+    prepare_settled = 0;
 
     static struct Compiler workers[PREPARE_THREADS_MAX];
     set = getenv("SSBU_PREPARE_THREADS");
@@ -207,12 +237,38 @@ static void prepare_run(void) {
         Sleep(50);
     }
     InterlockedExchange(&prepare_stop, 1);   /* (a thread still at a shader ends after it) */
-    prepare_save(key);
-    prepare_show("Starting the game", -1);
-    watchdog_pause(0);
+    late_flush();   /* (ps5/late_write.h: the driver's entries still in memory, before the mark that says they are made) */
+    int saved = prepare_save(key), whole =prepare_done >= (LONG)scene_nprepare;
     double spent = (GetTickCount64() - t0) / 1000.0;
     W54(warm54_report("prepare");)
-    fprintf(stderr, "[prepare] end: %s, %ld/%u in %.1f s, %.1f shaders a second; caches %llu MB translated, %llu MB driver\n", end, (long)prepare_done,
-            scene_nprepare, spent, spent > 0 ? (prepare_done - (LONG)before) / spent : 0.0, (unsigned long long)(prepare_translated() >> 20),
-            (unsigned long long)(prepare_driver() >> 20));
+    char line[300];
+    snprintf(line, sizeof line, "%s, %ld/%u in %.1f s, %.1f shaders a second; caches %llu MB translated, %llu MB driver", end, (long)prepare_done,
+             scene_nprepare, spent, spent > 0 ? (prepare_done - (LONG)before) / spent : 0.0, (unsigned long long)(prepare_translated() >> 20),
+             (unsigned long long)(prepare_driver() >> 20));
+    fprintf(stderr, "[prepare] end: %s\n", line);
+    scene_driver_ns = 0;   /* (the [scene] lines' average is of the later ones) */
+
+    /* For a test: the game starts again in a process without the thousands of shaders DXVK keeps. Not when the file that
+     * ends this did not get written, nor with SSBU_PREPARE=2: it would come here each time. */
+    set = getenv("SSBU_PREPARE_RESTART");
+    int again = set && atoi(set) > 0;
+    if (whole && saved && mode != 2 && again) {
+        prepare_note(line);
+        fprintf(stderr, "[prepare] restarting the game\n");
+        prepare_show("Shaders ready. Restarting the game\nIf it closes, start it again", -1);
+        Sleep(2000);   /* (what DXVK and the driver still write) */
+        settings_restart();
+        for (int i = 0; i < 100; i++) {   /* (the system ends this process) */
+            prepare_show("Shaders ready. Restarting the game\nIf it closes, start it again", -1);
+            Sleep(100);
+        }
+        fprintf(stderr, "[prepare] still here 10 s after the restart was asked for: this process goes on\n");
+    }
+    if (whole) {
+        prepare_settled = 1;   /* (its end line is in this log) */
+        prepare_save(key);
+        fprintf(stderr, "[prepare] the game goes on in this process\n");
+    }
+    prepare_show("Starting the game", -1);
+    watchdog_pause(0);
 }

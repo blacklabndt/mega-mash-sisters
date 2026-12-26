@@ -216,6 +216,10 @@ void d_barrier(Fsr31Bridge* b,bool entry) {
                            0, 1, &m, 0, nullptr, 0, nullptr);
 }
 
+// The interpolation's and the AA's jobs since the last report: from the hand-over until the queue's thread sent them to the
+// GPU. That thread also sends the presents, and waits in them for a free image. All under the renderer's lock.
+struct Submits { unsigned jobs,over1,over4; uint64_t sum,max; } submits;
+
 // 1 idle, 0 timeout, -1 device error.
 int waitGpu(Fsr31Bridge* b, uint64_t ns) {
   if (!b->inFlight) return 1;
@@ -229,6 +233,9 @@ int waitGpu(Fsr31Bridge* b, uint64_t ns) {
   if(pending<0)return -1;
   if(pending==2){
     __atomic_store_n(&b->pendingSubmit,0,__ATOMIC_RELEASE);
+    submits.jobs++;submits.sum+=b->submitDelay;
+    submits.over1+=b->submitDelay>1000000;submits.over4+=b->submitDelay>4000000;
+    if(b->submitDelay>submits.max)submits.max=b->submitDelay;
     if(!(++b->submittedCount%300))
       fprintf(stderr,"[series-queue] n=%u delay_us=%llu wait_us=%llu\n",b->submittedCount,(unsigned long long)b->submitDelay/1000,(unsigned long long)b->queueWait/1000);
   }
@@ -881,6 +888,36 @@ extern "C" void fsr31b_reset_history(Fsr31Bridge* b) {
 extern "C" int fsr31b_wait(Fsr31Bridge* b, uint64_t timeout_ns) {
   return b ? waitGpu(b, timeout_ns) : -1;
 }
+
+extern "C" void fsr31b_submits(Fsr31Bridge* b, unsigned long long out[7]) {
+  out[0]=submits.jobs;out[1]=submits.sum;out[2]=submits.max;out[3]=submits.over1;out[4]=submits.over4;
+  out[5]=out[6]=0;
+  if(b)for(auto& band:b->pc.bands)if(band.n&&band.last>=out[6]){out[5]=band.mean;out[6]=band.last;}
+  submits=Submits{};
+}
+
+#ifdef SWAP_IMAGES
+// The driver's swap chain, with four images (of the five that the output has anyway) where three are asked for, on a 120 Hz
+// output: at 60 Hz no pictures are generated, and one more in the queue could only add delay.
+// SSBU_PRESENT_IMAGES: 3 leaves it at three, 4 or 5 makes that many at any rate; three if that fails.
+// With three, one is on the screen and one waits for its refresh, so each present holds up the queue's thread, and all the
+// drawing behind it, until a refresh has freed the third.
+extern "C" unsigned fsr_display_rate();   // (presentation-probe.cpp: the output's, in thousandths of a hertz)
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL __real_wsi_CreateSwapchainKHR(VkDevice,const VkSwapchainCreateInfoKHR*,const VkAllocationCallbacks*,VkSwapchainKHR*);
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL __wrap_wsi_CreateSwapchainKHR(VkDevice device,const VkSwapchainCreateInfoKHR* info,const VkAllocationCallbacks* alloc,VkSwapchainKHR* chain) {
+  const char* set=std::getenv("SSBU_PRESENT_IMAGES");
+  const unsigned rate=fsr_display_rate();   // (known: the surface is made before)
+  const unsigned want=set&&*set>='3'&&*set<='5'&&!set[1]?unsigned(*set-'0'):rate>=119000&&rate<=121000?4:0;
+  if(want>info->minImageCount){
+    auto more=*info;
+    more.minImageCount=want;
+    auto rc=__real_wsi_CreateSwapchainKHR(device,&more,alloc,chain);
+    fprintf(stderr,"[present-images] asked=%u made=%u rc=%d\n",info->minImageCount,want,(int)rc);
+    if(rc==VK_SUCCESS)return rc;
+  }else fprintf(stderr,"[present-images] asked=%u, as it is\n",info->minImageCount);
+  return __real_wsi_CreateSwapchainKHR(device,info,alloc,chain);
+}
+#endif
 
 extern "C" const char* fsr31b_last_error(const Fsr31Bridge* b) {
   return b && b->error ? b->error : "No bridge";

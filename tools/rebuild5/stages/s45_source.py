@@ -20,7 +20,8 @@ from common import Problem
 
 NAME = 'Get the port\'s source at the pinned commit'
 OPTIONS = ('port_commit',)
-MUST_HAVE = ['LICENSE', 'NOTICE.md', 'runtime/recomp.h', 'runtime/ps5/boot.c', 'tools/ps5/build_runtime.py', 'tools/recomp.py', 'tools/build_game.py']
+MUST_HAVE = ['LICENSE', 'NOTICE.md', 'runtime/recomp.h', 'runtime/ps5/boot.c', 'runtime/ps5/dxvk/radv_loader.cpp', 'runtime/ps5/fg/fsr/aa.cpp',
+             'tools/ps5/build_runtime.py', 'tools/recomp.py', 'tools/build_game.py']
 GAME_FOLDERS = ('dump', 'build')            # made from the game, never part of the source
 
 

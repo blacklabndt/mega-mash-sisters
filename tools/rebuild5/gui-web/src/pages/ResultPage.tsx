@@ -22,13 +22,11 @@ interface Props {
 }
 
 export function ResultPage({ state, act, toBuild }: Props) {
-  const { result, build, choice, stages } = state;
+  const { result, build, stages } = state;
   const { app, shaders, places } = result;
-  const variant = app?.variant ?? "";
   const facts = app && [
     ["Title", app.title_name],
     ["Title id", app.title_id],
-    ["Picture", choice.variants[variant] ?? variant],
     [
       "Folder",
       app.bytes &&
@@ -93,12 +91,6 @@ export function ResultPage({ state, act, toBuild }: Props) {
             </dl>
           )}
         </section>
-        {result.other_variant && (
-          <Alert color="warning">
-            This title was made for the other picture setting. Build again to
-            change it.
-          </Alert>
-        )}
         {app && (
           <Alert color="warning">
             The output holds the game. It is for your own console only. Never

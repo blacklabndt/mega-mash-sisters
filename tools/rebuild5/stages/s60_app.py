@@ -16,7 +16,7 @@ import parts
 from common import Problem
 
 NAME = 'Put the application folder together'
-OPTIONS = ('variant', 'title_id', 'title_name', 'icon', 'data_folder')
+OPTIONS = ('title_id', 'title_name', 'icon', 'data_folder')
 # Title ids of other homebrew. A title with the same id would take its place on the console.
 TAKEN = {'PPSA99002', 'PPSA99008', 'PPSA99010', 'PPSA99014', 'PPSA99015', 'PPSA99100', 'PPSA99130', 'PPSA99169', 'PPSA99288', 'PPSA99988', 'PPSA99996',
          'PPSA99997', 'PPSA99998', 'PPSA99999'}
@@ -70,7 +70,7 @@ def param_json(cfg, date):
     label = re.sub(r'[^A-Z0-9]', '', cfg.title_name.upper())[:16].ljust(16, '0')
     return dict(sorted({
         'ageLevel': {'default': 0}, 'applicationCategoryType': 0, 'applicationDrmType': 'free', 'attribute': 0, 'attribute2': 0,
-        'attribute3': 64 if cfg.fg else 0,                          # 64: the title may put out 120 Hz
+        'attribute3': 64,                                           # the title may put out 120 Hz
         'conceptId': cfg.title_id[4:], 'contentBadgeType': 1, 'contentId': f'UP9000-{cfg.title_id}_00-{label}', 'contentVersion': '01.000.000',
         'downloadDataSize': 256, 'gameIntent': {'permittedIntents': [{'intentType': 'launchActivity'}]},
         'kernel': {'flexibleMemorySize': 1024 << 20},               # 1 GiB, the most that the console gives
@@ -118,8 +118,8 @@ def run(cfg, log):
             log(f'not possible yet: {error}')
         return
     linked = common.read_json(cfg.link_folder / 'link.json')
-    if not linked or linked['fg'] != cfg.fg or linked.get('autotest') or linked['program_bytes'] != program.stat().st_size:
-        raise Problem(f'work/{cfg.link_folder.name} does not hold a finished program of this variant')
+    if not linked or linked.get('autotest') or linked['program_bytes'] != program.stat().st_size:
+        raise Problem(f'work/{cfg.link_folder.name} does not hold a finished program')
     if problem := common.too_large(common.load_size(program)):
         raise Problem(problem)
     files, layers = game_files(cfg)
@@ -149,7 +149,7 @@ def run(cfg, log):
     if spare:
         log(f'{len(spare)} more files are in the folder, put there by a later stage or an earlier build: ' + ', '.join(spare[:4]))
     aoc = app / 'data/dump/modules/aoc.cfg'
-    facts = dict(title_id=cfg.title_id, title_name=cfg.title_name, variant=cfg.variant, eboot_sha256=common.sha256(app / 'eboot.bin'),
+    facts = dict(title_id=cfg.title_id, title_name=cfg.title_name, eboot_sha256=common.sha256(app / 'eboot.bin'),
                  eboot_bytes=(app / 'eboot.bin').stat().st_size, load_bytes=linked['load_bytes'], files=len(here), bytes=sum(p.stat().st_size for p in here),
                  dlc=sum(l[:1].isdigit() for l in aoc.read_text(encoding='utf-8').splitlines()) if aoc.is_file() else 0,
                  source_commit=linked.get('source_commit'), data_folder=cfg.data_folder)
@@ -165,8 +165,8 @@ def check(cfg):
     known = common.read_json(record(cfg))
     if not known or not (cfg.app / 'eboot.bin').is_file():
         return ['the application folder has not been made']
-    if (known['title_id'], known['title_name'], known['variant']) != (cfg.title_id, cfg.title_name, cfg.variant):
-        return [f'the application folder is of {known["title_id"]} "{known["title_name"]}", {known["variant"]}']
+    if (known['title_id'], known['title_name']) != (cfg.title_id, cfg.title_name):
+        return [f'the application folder is of {known["title_id"]} "{known["title_name"]}"']
     if (cfg.app / 'eboot.bin').stat().st_size != known['eboot_bytes']:
         return ['eboot.bin is not the file that staged.json describes']
     missing = [n for n in ('sce_module/libc.prx', 'sce_sys/icon0.png', 'sce_sys/param.json', 'data/dump/modules/romfs.cfg') if not (cfg.app / n).is_file()]

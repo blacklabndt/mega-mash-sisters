@@ -14,7 +14,13 @@ The licence covers source code only. It gives no rights to Super Smash Bros. Ult
 |---|---|---|---|
 | `runtime/ps4/`, `tools/ps4/`, and what the console branches in `runtime/linux/`, `runtime/host.c`, `runtime/kernel.c`, `runtime/gpu_d3d11.c` and other shared files of `runtime/` take from them | the PS4 port of the game, github.com/iHaiDeeZ/SSBU, commit 7e83c0e (`patches/windowsmash-ps4.patch`) | MIT | origin named in `tools/ps4/build_ps4.py`; text below |
 | `runtime/ps5/fg/bridge/cs37.cpp`, `interop37.cpp`, `queue40.cpp` | DXVK 3.1.1 (`src/dxvk/dxvk_cs.cpp`, `src/d3d11/d3d11_interop.cpp`, `src/dxvk/dxvk_queue.cpp`), changed | zlib/libpng | yes, short; text below |
+| `runtime/ps5/dxvk/dxvk_adapter.cpp`, `dxvk_image.cpp`, `dxvk_shader_cache.cpp`, `util_file.cpp` | DXVK 3.1.1 (`src/dxvk/`, `src/util/util_file.cpp`), changed; the last two with changes of the PS4 port too | zlib/libpng | yes, short; text below |
+| `runtime/ps5/dxvk/presentation-probe.cpp` | the file `src/wsi/ps4/wsi_platform_ps4.cpp` that the PS4 port adds to DXVK, changed | zlib/libpng, as DXVK | yes, short; text below |
+| `tools/rebuild5/patches/dxvk-3.1.1.patch` | changes to DXVK 3.1.1; most come from `patches/dxvk-ps4.patch` of the PS4 port | zlib/libpng, as DXVK | here; text below |
+| `tools/rebuild5/patches/libdisplay-info.patch` | one changed line of libdisplay-info; Copyright (c) 2022 The libdisplay-info Contributors | MIT | here |
+| `tools/rebuild5/patches/fidelityfx-1.1.4.patch` | changes to two files of the FidelityFX SDK 1.1.4 | MIT, as the SDK | in the patch; text below |
 | `runtime/gpu_d3d11.c`, the shaders `easu` and `rcas` | AMD FidelityFX Super Resolution 1.0 (`ffx_fsr1.h`), rewritten for this renderer; it came with the PS4 port | MIT | origin and licence named; text below |
+| `runtime/ps5/fg/shaders/fsr1_cs.hlsl`, and `easu_cs.h` and `rcas_cs.h` compiled from it | the same two shaders of FSR 1.0 (`ffx_fsr1.h`), as compute shaders for the generated pictures | MIT | origin and licence named in the `.hlsl`; text below |
 | `runtime/ps5/sdk-heap/heap.c`, `placement.h` | PS5 payload SDK of mihawk-99, revision 55a2de04e3364f0a6c8d6c337dc95436cf091ef0, changed; Copyright (C) 2026 Mihawk | GPL-3.0-or-later | yes |
 | `tools/rebuild5/stages/s60_app.py`, the function that makes `param.json` | PS5_VulkanTemplate of mihawk-99 | MIT | yes |
 | `tools/rebuild5/gui-web/`, the start of the window's project | Flowbite React template, Themesberg | MIT | `gui-web/LICENSE` |
@@ -23,8 +29,8 @@ The licence covers source code only. It gives no rights to Super Smash Bros. Ult
 
 In `runtime/ps4/` the files `data_directory.h` (new), `start.c` and `window.c` differ from the PS4 port's; so do later changes to the others.
 
-`heap.c` was changed for this port on 2026-12-14: `reserve_range` tries fixed places that leave the game's own memory free. It may differ from the original
-elsewhere, and `placement.h` may differ from the original too. Their licence is the GPL, version 3 or later: [LICENSE](LICENSE).
+`heap.c` was changed for this port on 2026-12-14: `reserve_range` tries fixed places that leave the game's own memory free; and on 2026-12-25: the bytes in use
+are kept as a running total, so that a report does not have to count them. It may differ from the original elsewhere, and `placement.h` may differ from the original too. Their licence is the GPL, version 3 or later: [LICENSE](LICENSE).
 
 The licence text for FSR 1.0 below was taken from `sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1.h` and `LICENSE.txt` of the FidelityFX SDK 1.1.4 (commit
 c6efa6bf7f2027b3ec94f28578bb5965eabb9e55), which holds AMD's current copy of that file. The copyright year is the one given there.
@@ -42,14 +48,17 @@ The game's movies and music are decoded by libvpx 1.15.2 and Opus 1.5.2, which c
 
 ## Used by the build, not in this repository
 
+`runtime/ps5/dxvk/radv_loader.cpp` and `runtime/ps5/fg/fsr/` are the port's own, under the GPL, version 3 or later.
+
 | Part | Licence |
 |---|---|
 | DXVK 3.1.1 with changes for the PS5 | zlib/libpng |
-| RADV (Mesa) for the PS5 | MIT for most of it; single files have others, as Mesa's `docs/license.rst` says |
+| RADV, Mesa's Vulkan driver, from the PS5 port of Mesa by mihawk-99 (github.com/mihawk-99/PS5_Mesa), built with that author's PS5_Vulkan (github.com/mihawk-99/PS5_Vulkan) | MIT for most of it; single files have others, as Mesa's `docs/license.rst` says |
 | vkd3d 2.1 (`vkd3d-shader`), Wine project | LGPL-2.1-or-later |
 | AMD FidelityFX SDK 1.1.4 (FSR 3.1), called by `runtime/ps5/fg/bridge/` | MIT; text below |
 | PS5 payload SDK, PS5_Vulkan | GPL-3.0-or-later |
-| the PS4 port's changes to DXVK, github.com/iHaiDeeZ/SSBU | as DXVK |
+| SPIRV-Headers, to compile vkd3d | MIT and CC-BY-4.0 |
+| win_flex and win_bison 2.5.25, glslang 16.7.0, Meson 1.12.1, Ninja 1.13.2: they run, nothing of them is linked | GPL-3.0-or-later with the Bison exception and BSD; BSD-3-Clause and others; Apache-2.0; Apache-2.0 |
 | LLVM and Clang 18.1.8 | Apache-2.0 WITH LLVM-exception |
 
 A finished build links these parts, so it carries their licences too. It also holds the game and must never be passed on.

@@ -19,9 +19,13 @@ You also need a console that runs homebrew. This project does not help with that
 
 ## What the port adds
 
-- the game on the PS5 with Direct3D 11 through DXVK and the RADV driver, as one build: up to 3840x2160 and 120 Hz
-- resolution, FSR 1 upscaling, frame generation and Native AA (AMD FSR 3.1) as choices in the settings menu, kept between starts
-- a settings menu for the controller
+- the game on the PS5 with Direct3D 11 through DXVK and the RADV driver, as one build for every screen: put out at 3840x2160 and 120 Hz, or
+  at 60 Hz on a screen without 120 Hz
+- a settings menu for the controller, kept between starts:
+  - Resolution, the size the game draws at: 3840x2160 (the default), 2560x1440 or 1920x1080. A change takes effect after closing and starting the
+    game again. The smaller sizes are scaled to 3840x2160 with FSR 1; the rows for upscaling and FSR sharpness apply only to them
+  - frame generation (AMD FSR 3.1), for a screen with 120 Hz, at all three resolutions
+  - anti-aliasing (Native AA, AMD FSR 3.1), for a screen with 120 Hz, only at 3840x2160
 - DualSense controllers, with motion; controllers that go away and come back; the console's own keyboard
 - shaders made ahead on the PC, and prepared at the first start and while a match loads
 
@@ -31,7 +35,7 @@ Online play is off in this port.
 
 | Folder | What |
 |---|---|
-| `runtime/ps5/` | the PS5's part of the runtime; frame generation and Native AA in `runtime/ps5/fg/` |
+| `runtime/ps5/` | the PS5's part of the runtime; frame generation and Native AA in `runtime/ps5/fg/`, changed files of DXVK in `runtime/ps5/dxvk/` |
 | `runtime/ps4/`, `tools/ps4/` | the PS4 layer that the PS5's builds on |
 | `tools/ps5/` | compiles the runtime for the PS5 |
 | `tools/rebuild5/` | the rebuild tool: from your game files to the finished application folder |
@@ -40,8 +44,10 @@ Everything else is OpenSmash-Ultimate, with changes in the runtime's shared file
 
 ## Build the port
 
-The rebuild tool runs on Windows. It needs Python 3.12 or later with Pillow and pycryptodomex, Git, the toolchain that its README lists, and about
-100 GB of space. **The tool has not been run from start to end yet;** its stages were tried one by one, some only as dry runs.
+The rebuild tool runs on Windows. It needs Git, Python 3.12 or later with a few modules, Microsoft's Build Tools, the PS5 toolchain that
+[its README](tools/rebuild5/README.md) names (a public download), and about 100 GB of space. DXVK, AMD's FidelityFX SDK and vkd3d are
+fetched and compiled by the tool. **The tool has not been run from start to end yet;** its stages were tried one by one, some only as dry runs, and
+the fetching over the network not at all. [GAPS-build.md](tools/rebuild5/GAPS-build.md) says exactly what was tried.
 
     git clone <address of this repository>
     cd <folder>/tools/rebuild5
@@ -59,16 +65,34 @@ Then:
 
 The first line looks whether all tools are there and names what is missing. `run` can be stopped and started again. See [tools/rebuild5/README.md](tools/rebuild5/README.md).
 
-**Not complete yet:** the build also needs a folder of helper sources (`base_tree`: DXVK with the changes for the PS5, and the scripts that compile
-the libraries). It is not in this repository yet, so this source cannot be built from a fresh clone alone.
-<!-- TO DO: remove this paragraph when the folder is published. The files named GAPS-*.md in tools/rebuild5 have the details. -->
-
 Never commit `rebuild5.toml`: it has the places of your game and your keys. Git ignores it.
 
 ## How this port was written
 
 The port's code, its build tooling and this documentation were written largely with the help of AI coding assistants, directed, tested and
 reviewed on real hardware by the port's author. Bug reports are welcome.
+
+## Credits and thanks
+
+This port stands on other people's work. The licences and copyright lines are in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [NOTICE.md](NOTICE.md); this is the plain list of who made what.
+
+- **OpenSmash-Ultimate**, and WindowSmash and ssbu-recomp before it: the recompiler, the runtime and the Direct3D 11 renderer that all of
+  this is built on.
+- **ShiroKlein**, the PS4 port ([iHaiDeeZ/SSBU](https://github.com/iHaiDeeZ/SSBU)): the console layer in `runtime/ps4/` that the PS5's
+  part builds on, and the first FSR 1 pass in the renderer.
+- **Mihawk** ([mihawk-99](https://github.com/mihawk-99)): RADV, Mesa's Vulkan driver, running on the PS5
+  ([PS5_Mesa](https://github.com/mihawk-99/PS5_Mesa)); PS5_Vulkan, the platform layer and application template around it; the PS5 payload
+  SDK, whose heap code is in `runtime/ps5/sdk-heap/`; and Longshot Oberon, whose controller layout `runtime/ps5/pad.c` follows. Without
+  the driver there would be no picture.
+- **Mesa and RADV's authors**: the driver itself.
+- **DXVK** (Philip Rebohle, Joshua Ashton, Robin Kertels, Jeffrey Ellison and its contributors): Direct3D 11 on Vulkan.
+- **The Wine project**, vkd3d: the shader compiler.
+- **AMD**: FidelityFX Super Resolution 1.0 and 3.1.
+- **OpenOrbis, shadPS4, ps5-ezremote-client, switchbrew and libnx**: what is publicly known about the consoles' interfaces.
+- **Opus and libvpx**: the game's music and movies.
+
+The port itself is by **Phoenix606**.
 
 ## Licence of the port
 

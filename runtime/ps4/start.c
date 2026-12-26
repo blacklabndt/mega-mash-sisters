@@ -25,51 +25,6 @@ __attribute__((weak)) void ps4_port_start(void);
  * SSBU_WITH_DATA=1): /app0/data holds dump/ as the tree has it (romfs.cfg naming /app0/data). */
 #define APP_DATA "/app0/data"
 static int app_data = -1;
-#ifdef SSBU_ROSTER_PROFILE
-#define PROFILE TREE "/roster-profile"
-#define USER_SAVE "/0123456789abcdeffedcba9876543210/save_data"
-static int profile_ready;
-static int import_profile_file(const char *leaf, size_t expected) {
-    char src[256], dst[256], tmp[272];
-    snprintf(src,sizeof src,APP_DATA "/roster-profile/%s",leaf);
-    snprintf(dst,sizeof dst,PROFILE USER_SAVE "/%s",leaf);
-    snprintf(tmp,sizeof tmp,"%s.import",dst);
-    struct stat st;
-    if (!stat(dst,&st)) return st.st_size == expected;
-    if (errno!=ENOENT || stat(src,&st) || st.st_size!=expected) return 0;
-    int in=open(src,O_RDONLY);
-    if (in<0) return 0;
-    int out=open(tmp,O_WRONLY|O_CREAT|O_TRUNC,0600);
-    if (out<0) {close(in);return 0;}
-    static unsigned char buf[32768];
-    size_t copied=0;
-    while (copied<expected) {
-        ssize_t n=read(in,buf,sizeof buf);
-        if (n<=0 || write(out,buf,n)!=n) break;
-        copied+=(size_t)n;
-    }
-    int ok=copied==expected && fsync(out)==0;
-    if (close(out)) ok=0;
-    close(in);
-    if (ok && !rename(tmp,dst)) return 1;
-    unlink(tmp);
-    return 0;
-}
-static void init_roster_profile(void) {
-    mkdir(PROFILE,0777);
-    mkdir(PROFILE "/0123456789abcdeffedcba9876543210",0777);
-    mkdir(PROFILE USER_SAVE,0777);
-    mkdir(PROFILE USER_SAVE "/mii",0777);
-    mkdir(PROFILE USER_SAVE "/spirits",0777);
-    mkdir(PROFILE USER_SAVE "/stage",0777);
-    profile_ready=import_profile_file("mii/mii_64.bin",410432)
-        && import_profile_file("mii/mii_65.bin",410432)
-        && import_profile_file("mii/mii_66.bin",410432)
-        && import_profile_file("spirits/spirits_param.bin",1048576)
-        && import_profile_file("system_data.bin",5982968);
-    fprintf(stderr,"[boot] separate roster profile ready=%d\n",profile_ready);
-}
-#endif
 
 /* A relative path with its "." and ".." taken out, as text (either slash): the kernel walks ".."
  * only through folders that exist, and the runtime names its folders from dump/modules - the save
@@ -109,12 +64,6 @@ const char *rt_ps4_path(const char *path) {
     tidy[0] = 0;
     tidy_path(tidy, sizeof tidy, path);
     const char *rel = tidy;
-#ifdef SSBU_ROSTER_PROFILE
-    if (profile_ready && (!strcmp(rel,"save") || !strncmp(rel,"save/",5))) {
-        snprintf(buf,sizeof bufs[0],PROFILE "%s",rel+4);
-        return buf;
-    }
-#endif
     if (app_data < 0) {
         struct stat st;
         app_data = stat(APP_DATA "/dump/modules/romfs.cfg", &st) == 0;
@@ -171,12 +120,6 @@ void ps4_start(const char **dir, int *options) {
     mkdir(TREE "/dump", 0777);   /* (the shader cache's own files: with the data in the package, nothing else makes it) */
     mkdir(TREE "/reports", 0777);
     mkdir(TREE "/screenshots", 0777);
-#ifdef SSBU_ROSTER_PROFILE
-    /* A packaged shadercache-new directory shadows directory creation.
-       New individual files still resolve to the writable tree. */
-    mkdir(TREE "/dump/shadercache-new", 0777);
-    init_roster_profile();
-#endif
     if (ps4_port_start) ps4_port_start();
     *dir = "dump/modules";
     *options = 1;

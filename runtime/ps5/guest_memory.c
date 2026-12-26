@@ -25,6 +25,25 @@ size_t ps4_direct_memory_size(void) __asm__("sceKernelGetDirectMemorySize");
 int32_t ps4_munmap(void *addr, size_t len) __asm__("sceKernelMunmap");
 int32_t ps4_mprotect(const void *addr, size_t len, int32_t prot) __asm__("sceKernelMprotect");
 
+/* The kernel calls below, counted and timed for ps5/stall_probe.h (in the processor's own ticks). Off: one load a call. */
+enum { MT_MAP, MT_RESERVE, MT_PROTECT, MT_OTHER, MT_KINDS };
+static volatile int map_timing;
+static struct { u64 calls, ticks, worst; } map_times[MT_KINDS];
+static int32_t map_timed(int kind, u64 t0, int32_t r) {
+    if (!t0) return r;
+    u64 took = __builtin_ia32_rdtsc() - t0, worst = __atomic_load_n(&map_times[kind].worst, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&map_times[kind].calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&map_times[kind].ticks, took, __ATOMIC_RELAXED);
+    while (took > worst && !__atomic_compare_exchange_n(&map_times[kind].worst, &worst, took, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return r;
+}
+#define MAP_TIMED(kind, call) ({ u64 t0_ = map_timing ? __builtin_ia32_rdtsc() : 0; map_timed(kind, t0_, call); })
+#define ps4_map_direct(...) MAP_TIMED(MT_MAP, (ps4_map_direct)(__VA_ARGS__))
+#define ps4_reserve_range(...) MAP_TIMED(MT_RESERVE, (ps4_reserve_range)(__VA_ARGS__))
+#define ps4_mprotect(...) MAP_TIMED(MT_PROTECT, (ps4_mprotect)(__VA_ARGS__))
+#define ps4_munmap(...) MAP_TIMED(MT_OTHER, (ps4_munmap)(__VA_ARGS__))
+#define ps4_allocate_direct(...) MAP_TIMED(MT_OTHER, (ps4_allocate_direct)(__VA_ARGS__))
+
 #define GPAGE 0x1000ull     /* a guest page: what is committed */
 #define HPAGE 0x4000ull     /* a host page: what is protected */
 #define CHUNK 0x10000ull    /* what is mapped */
@@ -313,6 +332,43 @@ int rt_ps4_fault(void *address, int writing) {
         ok = repeats < 4;
     }
     return ok;
+}
+
+/* ---- the stall probe's part (ps5/stall_probe.h) ---------------------------------------------- */
+void rt_ps4_map_timing(int on) { map_timing = on; }
+
+/* The calls since the last time asked, by kind (map, reserve, protect, the others): how many, their ticks, the worst's. */
+void rt_ps4_map_times(unsigned long long calls[4], unsigned long long ticks[4], unsigned long long worst[4]) {
+    _Static_assert(MT_KINDS == 4, "the callers' arrays");
+    for (int k = 0; k < MT_KINDS; k++) {
+        calls[k] = __atomic_exchange_n(&map_times[k].calls, 0, __ATOMIC_RELAXED);
+        ticks[k] = __atomic_exchange_n(&map_times[k].ticks, 0, __ATOMIC_RELAXED);
+        worst[k] = __atomic_exchange_n(&map_times[k].worst, 0, __ATOMIC_RELAXED);
+    }
+}
+
+/* One chunk of the probe's own mapped and given back, as a game's chunk is, without the lock: only the kernel's part.
+ * For one thread. Not counted above. 1: both took. */
+int rt_ps4_probe_map(unsigned long long *map_ticks, unsigned long long *back_ticks) {
+    static u64 window;
+    static u32 chunk = NO_PHYS;
+    if (!window || chunk == NO_PHYS) {
+        stack_ready();
+        lock_at(ML_ALLOC, 0);
+        if (!window) window = host_range(CHUNK);
+        if (chunk == NO_PHYS) chunk = take_phys();
+        unlock();
+        if (!window || chunk == NO_PHYS) return 0;
+    }
+    void *at = (void *)(uintptr_t)window;
+    u64 t0 = __builtin_ia32_rdtsc();
+    int32_t r = (ps4_map_direct)(&at, CHUNK, PROT_RW, MAP_FIXED_PS4, (off_t)chunk * (off_t)CHUNK, CHUNK);
+    u64 t1 = __builtin_ia32_rdtsc();
+    void *back = (void *)(uintptr_t)window;
+    int32_t b = (ps4_reserve_range)(&back, CHUNK, MAP_FIXED_PS4, 0);
+    *map_ticks = t1 - t0;
+    *back_ticks = __builtin_ia32_rdtsc() - t1;
+    return r == 0 && b == 0;
 }
 
 /* ---- reservations --------------------------------------------------------------------------- */

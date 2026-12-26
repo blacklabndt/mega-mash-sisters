@@ -59,7 +59,7 @@ for stage in ORDER[places[0]:places[1] + 1]:
         sys.exit(1)
     if stage == 's60_app':
         (output / 'PPSA00000').mkdir(parents=True, exist_ok=True)
-        (output / 'staged.json').write_text(json.dumps({'title_id': 'PPSA00000', 'variant': config['variant'], 'files': 3, 'bytes': 5000000}))
+        (output / 'staged.json').write_text(json.dumps({'title_id': 'PPSA00000', 'files': 3, 'bytes': 5000000}))
         (output / 'INSTALL.md').write_text('how to')
     state(stage, started=now, finished=now, seconds=1)
     print(f'== {stage}: done, 1 s', flush=True)

@@ -19,24 +19,20 @@ port_source = 'E:\rebuild5\port'            # a git repository on this PC ...
 port_commit = ''                            # the full 40-digit id that belongs to this version of the tool
 
 [tools]
-deps = 'E:\rebuild5\deps'                   # the compiler (LLVM 18.1.8), the PS5 SDK, PS5_Vulkan and the Vulkan driver
-base_tree = 'E:\rebuild5\base'              # DXVK, vkd3d, the codecs and their build scripts
-fsr_sdk = 'E:\rebuild5\amd-fsr31-sdk'       # AMD FidelityFX SDK 1.1.4; only for variant 4k120
-# dxvk = 'E:\...'                           # only if it is not base_tree\dxvk
-# vkd3d = 'E:\...'                          # only if it is not base_tree\shader-compiler\vkd3d-2.1
-# python = 'E:\...\python.exe'              # with the module Pillow; otherwise the Python that runs this tool
+deps = 'E:\rebuild5\deps'                   # the compiler, the PS5 SDK and the Vulkan driver; README.md says where to get this folder
+# downloads = 'E:\...'                      # a folder with the archives of stage s46, if this PC shall not fetch them itself
+# dxvk = 'E:\...'                           # a git clone of DXVK v3.1.1 with its submodules; otherwise it is fetched
+# fsr_sdk = 'E:\...'                        # an unchanged git checkout of the FidelityFX SDK v1.1.4; otherwise it is fetched
+# python = 'E:\...\python.exe'              # with the modules Pillow, meson and ninja; otherwise the Python that runs this tool
 # git = 'E:\...\git.exe'                    # otherwise the git that Windows finds
-# pwsh = 'E:\...\pwsh.exe'                  # PowerShell 7; only for libraries = 'build'
 # game_python = 'E:\...\python.exe'         # with the module pycryptodomex, for the game files; otherwise python has to have it
 # vcvars = 'E:\...\vcvars64.bat'            # Microsoft's Build Tools, for the shader tools; otherwise they are looked for
 # clang_cl = 'E:\...\clang-cl.exe'          # with vcvars: one extra test of that compiler while the game is unpacked
 
 [options]
 verify_inputs = true                        # false skips reading the whole game files once to see whether they are damaged
-variant = '1080'                            # '1080': 1920x1080 at 60 Hz. '4k120': 3840x2160 at 120 Hz, with frame generation and Native AA in the menu
 jobs = 4                                    # how many files are compiled at once
 dry_run = false                             # true: only say what would be done
-libraries = 'ready'                         # 'build' compiles DXVK, vkd3d, the codecs and FSR from their sources
 title_id = 'PPSA99289'                      # PPSA and five digits. No other title on the console may have the same
 title_name = 'OpenSmash 13.0.5 boot test'   # what the home screen shows, up to 40 letters, digits, spaces, '.', '_' or '-'
 # icon = 'E:\my-picture.png'                # your own picture, a PNG of 512 by 512 pixels

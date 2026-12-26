@@ -51,7 +51,6 @@ shader and six are not valid; that is the same in the recorded run.
 6. **`aot-plain.exe`** is the same program with three changes for the PS5 switched off. The runtime asks for some shaders under both rules. If the
    runtime's rules change, `DECIDING` in `shader_common.py` has to name the new source files too.
 7. **A changed shader source makes everything again,** in a new folder `cache-<sources>`. The old folder stays; delete it by hand to get 2 to 3 GB back.
-8. **Shader stages do not depend on the variant.** The same two files serve 1080 and 4k120.
 
 ## What was tested
 

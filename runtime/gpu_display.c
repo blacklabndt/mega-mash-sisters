@@ -47,6 +47,9 @@
 #include "gpu_menu.h"
 #include "host.h"
 #include "testrun.h"
+#ifdef SSBU_PS5
+#include "ps5/resolution.h"
+#endif
 #include <wchar.h>
 #ifndef __APPLE__
 #include <dxgi.h>
@@ -173,6 +176,12 @@ static const char DEFAULT_INI[] =
     ";   (0: hidden; SSBU_NET_PING=0/1 wins over it).\n"
     "net_ping = 1\n"
     "\n"
+#ifdef SSBU_PS5
+    "; resolution = 2160 | 1440 | 1080: the size the game draws at (3840x2160, 2560x1440, 1920x1080). The output\n"
+    ";   stays 3840x2160; a smaller picture is scaled to it (upscaler, below). Read when the game starts.\n"
+    ";   render_scale, below, is not used on the PS5.\n"
+    "resolution = 2160\n"
+#endif
     "; render_scale = 1 | auto | a number from 0.5 to 4\n"
     ";   The game draws its pictures at 1920x1080. render_scale draws them this many times as wide and\n"
     ";   as tall: sharper on a bigger screen, more work for the graphics card (2 = four times the pixels).\n"
@@ -326,6 +335,18 @@ static void parse_fsr_sharpness(const char *v) {
     else fprintf(stderr, "[display] fsr_sharpness is a number from 0 to 2, not '%s'\n", v);
 }
 
+#ifdef SSBU_PS5
+/* resolution = 2160 | 1440 | 1080 (ps5/resolution.h); only the build with the 4K output uses it. Fixed for the run: the
+ * menu's choice is saved and taken at the next start. */
+static int cfg_resolution = PS5_RESOLUTION_4K, saved_resolution = -1;
+static const char *resolution_from = "default";
+static void parse_resolution(const char *v, const char *where, const char *from) {
+    int r = ps5_resolution_parse(v);
+    if (r < 0) fprintf(stderr, "[display] %s: resolution is 2160, 1440 or 1080, not '%s'\n", where, v);
+    else { cfg_resolution = r; resolution_from = from; }
+}
+#endif
+
 static char *trim(char *s) {
     while (*s == ' ' || *s == '\t') s++;
     char *e = s + strlen(s);
@@ -380,6 +401,7 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         else if (!_stricmp(key, "volume")) {}   /* (the master volume: ipc_audio.c's audio_master_volume reads it) */
         else if (!_stricmp(key, "language")) {}   /* (the game's language: hle_env.c reads it) */
 #ifdef SSBU_PS5
+        else if (!_stricmp(key, "resolution")) parse_resolution(value, path, "display.ini");
         else if (!_stricmp(key, "frame_generation") || !_stricmp(key, "native_aa")) {}   /* (ps5/fg/layer.h's lm_restore reads them; no use in the plain build) */
 #endif
         else if (!_stricmp(key, "experimental_ultrawide_online")) cfg.uw_online = atoi(value) != 0;
@@ -408,6 +430,9 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     if ((env = getenv("SSBU_LOW_LATENCY")) && *env) cfg.low_latency = atoi(env) != 0;
     if ((env = getenv("SSBU_WINDOW_SIZE")) && *env) sscanf(env, "%dx%d", &cfg.width, &cfg.height);
     if ((env = getenv("SSBU_RENDER_SCALE")) && *env) parse_render_scale(env);
+#ifdef SSBU_PS5
+    if ((env = getenv("SSBU_RESOLUTION")) && *env) parse_resolution(env, "SSBU_RESOLUTION", "SSBU_RESOLUTION, this run only");
+#endif
     if ((env = getenv("SSBU_RENDERER")) && *env) parse_renderer(env, "SSBU_RENDERER");
     if ((env = getenv("SSBU_ASPECT")) && *env) snprintf(cfg.aspect, sizeof cfg.aspect, "%s", env);
     if ((env = getenv("SSBU_VIEW")) && *env) parse_view(env, "SSBU_VIEW");
@@ -609,6 +634,13 @@ int display_upscaler(void) { load(); return cfg.upscaler; }
 float display_fsr_sharpness(void) { load(); return cfg.fsr_sharpness; }
 void display_set_upscaler(int upscaler) { load(); cfg.upscaler = upscaler; }
 void display_set_fsr_sharpness(float stops) { load(); cfg.fsr_sharpness = stops; }
+
+#ifdef SSBU_PS5
+int display_resolution(void) { load(); return cfg_resolution; }
+int display_resolution_saved(void) { load(); return saved_resolution < 0 ? cfg_resolution : saved_resolution; }
+void display_set_resolution(int index) { load(); saved_resolution = index; }
+const char *display_resolution_from(void) { load(); return resolution_from; }
+#endif
 
 /* (the settings menu) the render scale it saved: shown from now on, the renderer's own counts
  * only at the next start */

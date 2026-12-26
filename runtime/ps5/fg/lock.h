@@ -20,6 +20,7 @@ void qp_record(unsigned id,unsigned path,u64 flush,u64 lock_ns,u64 submit,u64 re
 }
 static unsigned qp_count,qp_timeout,qp_ticket,qp_served;
 static unsigned mid_waiter;
+static unsigned real_waiter;   /* the vsync thread waits for the lock with one of the game's pictures (d3d11_present) */
 static void fg_lock_held(u64 elapsed){   /* (the outermost leave, lock held) */
     if(!__atomic_load_n(&mid_waiter,__ATOMIC_ACQUIRE))return;
     ++blocked_count;

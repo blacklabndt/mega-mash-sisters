@@ -276,21 +276,6 @@ function Choices({
             `${plan.free === null ? "" : `${Math.floor(plan.free)} GB free. `}This run needs up to ${Math.round(plan.need)} GB${plan.little_space ? ", so it would probably fail" : ""}.`}
         </p>
       </div>
-      <div className={row}>
-        <Label htmlFor="variant">Picture</Label>
-        <Select
-          id="variant"
-          sizing="sm"
-          value={choice.variant}
-          onChange={(e) => set({ variant: e.target.value })}
-        >
-          {Object.entries(choice.variants).map(([name, words]) => (
-            <option key={name} value={name}>
-              {words}
-            </option>
-          ))}
-        </Select>
-      </div>
       <fieldset className={row}>
         <legend className="contents">
           <span className="text-sm font-medium">Stages</span>

@@ -5,9 +5,9 @@ Double-click `Rebuild Tool.cmd`. It runs `rebuild5.py` in the folder above; that
 
 | Screen | What it does |
 |---|---|
-| Setup | All settings of `rebuild5.toml`: your game files, the folders, the programs, the picture and the package. Shows for each place whether it is there. |
+| Setup | All settings of `rebuild5.toml`: your game files, the folders, the programs and the package. Shows for each place whether it is there. |
 | Check | Asks every stage whether its results are there and valid. Changes nothing. |
-| Build | Choose the work folder, the picture, and all stages or a part. Shows each stage, the time so far, about how much is left, and the log. A dry run only shows what would be done. |
+| Build | Choose the work folder, and all stages or a part. Shows each stage, the time so far, about how much is left, and the log. A dry run only shows what would be done. |
 | Result | What was made, how large it is, and the buttons to open the output folder and `INSTALL.md`. |
 | Credits | Whose work the tool uses, and the licences. |
 
@@ -24,7 +24,8 @@ If the computer goes to sleep, the build waits too. Do not edit files in the wor
 ## What it never does
 
 - It does not contact the console or any network, and uploads nothing. The window talks to its own small server on this computer (127.0.0.1),
-  which answers only that window. The tool itself fetches the port's source once if you give it an address.
+  which answers only that window. The tool itself fetches public sources: the libraries
+  (stage s46), and the port's own source if you give it an address.
 - It does not open your key files. It only shows the folder they are in.
 - It does not copy keys or game files.
 - It does not change `rebuild5.toml`. Your changes are kept in `gui\data`, and the tool gets a complete copy of the settings with them.

@@ -17,7 +17,7 @@ int ps5_menu_frame_generation(int change,char *value,size_t size){
     Menu56Stats s;menu56_stats(&s);
     const char *why=s.reason?s.reason:"";
     if(!fg_state.requested)snprintf(value,size,"Off");
-    else if(s.failed)snprintf(value,size,"On - stopped after an error: restart the game");
+    else if(s.failed)snprintf(value,size,"On - stopped after an error: close and start the game again");
     else if(!menu_rate_ok(&s))snprintf(value,size,"On - needs a 120 Hz screen");
     else if(!s.latched||!s.play_fg)snprintf(value,size,"On - starts when you close this menu");
     else if(s.gen_pct>=1)snprintf(value,size,"On - %.0f fps shown",s.shown_fps);
@@ -26,9 +26,29 @@ int ps5_menu_frame_generation(int change,char *value,size_t size){
     return 1;
 }
 #endif
+/* dir: 1 the next resolution, -1 the one before, 0 none; saved, and drawn at from the next start (gpu_d3d11.c scale_wanted) */
+int ps5_menu_resolution(int dir,char *value,size_t size);
+int ps5_menu_resolution(int dir,char *value,size_t size){
+    int now=display_resolution(),want=display_resolution_saved();
+    if(dir){
+        want=ps5_resolution_step(want,dir);
+        display_set_resolution(want);
+        int saved=settings_ini_set(display_ini_path(),NULL,"resolution",PS5_RESOLUTION[want].value);   /* (in the file when it returns) */
+        char how[80],back[24]="";
+        int there=settings_ini_get(display_ini_path(),NULL,"resolution",back,sizeof back);
+        fprintf(stderr,"[settings] resolution %s in %s: \"%s\"\n",saved&&there&&!strcmp(back,PS5_RESOLUTION[want].value)?"saved":"NOT saved",display_ini_path(),there?back:"");
+        ps5_resolution_scaling(how,sizeof how,PS5_RESOLUTION[want].w,PS5_RESOLUTION[want].h,menu56_out_w,menu56_out_h,
+                               fsr_selected()&&(fsr_cb||now==PS5_RESOLUTION_4K),display_fsr_sharpness());
+        fprintf(stderr,"[settings] resolution = %ux%u (render), output %ux%u, scaling = %s (from the menu, saved: from the next start; %ux%u until then)\n",
+                PS5_RESOLUTION[want].w,PS5_RESOLUTION[want].h,menu56_out_w,menu56_out_h,how,lm_w,lm_h);
+    }
+    snprintf(value,size,"%s%s",PS5_RESOLUTION[want].name,want!=now?" - after closing and starting the game again":"");
+    return 1;
+}
 #ifdef PS5_NATIVE_AA
 int ps5_menu_native_aa(int change,char *value,size_t size);
 int ps5_menu_native_aa(int change,char *value,size_t size){
+    if(lm_small()){snprintf(value,size,"Off - needs the resolution %s",PS5_RESOLUTION[PS5_RESOLUTION_4K].name);return 1;}   /* (the saved choice stays) */
     if(change){
         aa_requested=!aa_requested;
         settings_ini_set(display_ini_path(),NULL,LM_KEY_AA,aa_requested?"on":"off");
@@ -36,7 +56,7 @@ int ps5_menu_native_aa(int change,char *value,size_t size){
     Menu56Stats s;menu56_stats(&s);
     unsigned us=menu56_aa_cost();
     if(!aa_requested)snprintf(value,size,"Off");
-    else if(s.failed||s.aa_failed)snprintf(value,size,"On - stopped after an error: restart the game");
+    else if(s.failed||s.aa_failed)snprintf(value,size,"On - stopped after an error: close and start the game again");
     else if(!menu_rate_ok(&s))snprintf(value,size,"On - needs a 120 Hz screen");
     else if(!s.latched||!s.play_aa_on)snprintf(value,size,"On - starts when you close this menu");
     else if(!s.play_aa)snprintf(value,size,"On - waiting for a match");
@@ -51,7 +71,7 @@ int ps5_menu_native_aa(int change,char *value,size_t size){
  * the generated one between the two has a refresh more. fg_present_begin: 1 if this present shows lag_image. */
 static struct {u64 guest;unsigned next;int reset;} lag_now;
 static int fg_present_begin(u64 guest,const Surface *src,unsigned out_w,unsigned out_h){
-    int phase_ok=lm_armed()&&(!aa_requested||(!aa_error&&fsr_display_rate()>=119000&&fsr_display_rate()<=121000))&&src&&src->hw==3840&&src->hh==2160&&final_tex&&final_srv&&final_w==3840&&final_h==2160;
+    int phase_ok=lm_armed()&&(!aa_requested||(!aa_error&&fsr_display_rate()>=119000&&fsr_display_rate()<=121000))&&src&&src->hw==lm_w&&src->hh==lm_h&&final_tex&&final_srv&&final_w==lm_w&&final_h==lm_h;
     int dbuf_reset=!phase_ok||lm.frame-completed>4||dbuf_mode!=(unsigned)!!aa_requested;
     int idle_out=0;
 #ifndef PS5_NO_LAGIDLE
@@ -113,7 +133,7 @@ static void fg_present_end(int buffered,u64 request,u64 entry){
 
 /* ---- the draw's hooks ---- */
 static int fg_scene_draw(const Surface *c,const Surface *z,const D3D11_VIEWPORT *vp){   /* the scene's own pass, camera known, HUD not begun */
-    return lm.found&&!lm.dispatched&&z&&z->guest==lm.z&&c&&c->format==0xd1&&vp->Width==3840&&vp->Height==2160;
+    return lm.found&&!lm.dispatched&&z&&z->guest==lm.z&&c&&c->format==0xd1&&vp->Width==(float)lm_w&&vp->Height==(float)lm_h;   /* (for AA only) */
 }
 static void fg_draw_viewport(const Surface *c,const Surface *z,D3D11_VIEWPORT *vp){   /* AA's jitter, before the viewport is set */
     if(!fg_scene_draw(c,z,vp))return;
@@ -137,7 +157,7 @@ static void fg_draw_begin(int minus_one,float zmin,float zmax,Surface *c,Surface
     draw41=0;
 }
 static void fg_draw_end(Surface **rts,const Surface *z,int depth,int blend,unsigned count){
-    if(count==3&&rts[0]&&rts[0]->hw==3840&&rts[0]->hh==2160&&!blend){draw41=rt_now_ns();following42=latest42();}
+    if(count==3&&rts[0]&&rts[0]->hw==lm_w&&rts[0]->hh==lm_h&&!blend){draw41=rt_now_ns();following42=latest42();}
     cost_step("finish");
     lm_after(rts,blend,z&&depth,count);
 }

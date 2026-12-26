@@ -3,7 +3,7 @@
 
 A stage is a module stages/sNN_name.py with
     NAME                    a few words for the list
-    OPTIONS (optional)      names of options whose change makes the stage run again, for example ('variant',)
+    OPTIONS (optional)      names of options whose change makes the stage run again, for example ('data_folder',)
     inputs(cfg), outputs(cfg)   lists of paths; a folder counts with every file in it
     run(cfg, log)           does the work; log takes one line. With cfg.dry_run it only says what it would do
     check(cfg)              list of problems; empty = the outputs are there and valid. A text that starts with 'warning: ' does not count
@@ -15,7 +15,9 @@ Places in the work folder that more than one stage uses:
     cfg.main_objects        work/objects        the folder that has the main/ to link (compiled with RT_EXACT_NAN=0, see link_inputs in s55)
     cfg.sharing             work/sharing        batch01 ... batch19
     cfg.runtime             work/runtime        s50
-    cfg.link_folder         work/link-<variant> s55
+    cfg.external            work/external       the public sources and tools that s46 gets
+    cfg.library_folder      work/libraries      s47
+    cfg.link_folder         work/link           s55
     cfg.app                 output/<title_id>   s60
 Each of them can be named in the toml under [places], which is meant for tests and for taking up earlier work.
 """
@@ -32,7 +34,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOAD_LIMIT = 1_108_651_946          # bytes to load of the largest program that is known to start on the console. A build must stay under it
-VARIANTS = {'1080': '1920x1080 at 60 Hz', '4k120': '3840x2160 at 120 Hz, with frame generation and Native AA in the settings menu'}
 SKIP = {'.git', '__pycache__'}
 
 # Every key of the toml, by table: (name, kind, default). A key without a default (None) is only asked for by the stage that needs it.
@@ -41,10 +42,10 @@ KEYS = {
              ('firmware', 'path', None)],
     'folders': [('work', 'path', None), ('output', 'path', None)],
     'port': [('port_source', 'path', None), ('port_url', 'text', ''), ('port_commit', 'text', '')],
-    'tools': [('python', 'path', sys.executable), ('git', 'path', 'git'), ('deps', 'path', None), ('dxvk', 'path', None), ('vkd3d', 'path', None),
-              ('fsr_sdk', 'path', None), ('base_tree', 'path', None), ('pwsh', 'path', 'pwsh'), ('package_tool', 'path', None),
+    'tools': [('python', 'path', sys.executable), ('git', 'path', 'git'), ('deps', 'path', None), ('downloads', 'path', None),
+              ('dxvk', 'path', None), ('fsr_sdk', 'path', None), ('package_tool', 'path', None),
               ('package_keys', 'path', None), ('game_python', 'path', None), ('vcvars', 'path', None), ('clang_cl', 'path', None)],
-    'options': [('verify_inputs', 'switch', True), ('variant', 'text', '1080'), ('jobs', 'number', 4), ('dry_run', 'switch', False), ('libraries', 'text', 'ready'),
+    'options': [('verify_inputs', 'switch', True), ('jobs', 'number', 4), ('dry_run', 'switch', False),
                 ('title_id', 'text', 'PPSA99289'), ('title_name', 'text', 'OpenSmash 13.0.5 boot test'), ('icon', 'path', None),
                 ('data_folder', 'text', '/data/SSBU-OS5'), ('package', 'switch', False), ('package_full', 'switch', True),
                 ('package_keep_free', 'number', 10)],
@@ -58,7 +59,7 @@ class Problem(Exception):
 
 
 class Config:
-    """The toml as an object: cfg.work, cfg.variant ... Tables only group the keys; a key of another table or an unknown key is an attribute too."""
+    """The toml as an object: cfg.work, cfg.title_id ... Tables only group the keys; a key of another table or an unknown key is an attribute too."""
 
     def __init__(self, file, **changes):
         self.file = Path(file).resolve()
@@ -80,7 +81,6 @@ class Config:
             if kinds.get(name) == 'path':
                 value = None if value in (None, '') else self.path(name, value)
             setattr(self, name, value)
-        self.variant = str(self.variant).lower()
         if self.work:
             self.source_tree = self.source_tree or self.work / 'source'
             self.game_tree = self.game_tree or self.source_tree
@@ -92,17 +92,21 @@ class Config:
 
     def path(self, name, value):
         value = Path(os.path.expandvars(os.path.expanduser(str(value))))
-        if name in ('git', 'pwsh') and value.parent == Path('.'):       # a program found through PATH
+        if name == 'git' and value.parent == Path('.'):       # a program found through PATH
             return value
         return value if value.is_absolute() else (self.file.parent / value).resolve()
 
     @property
-    def fg(self):
-        return self.variant == '4k120'
+    def external(self):
+        return self.work / 'external'
+
+    @property
+    def library_folder(self):
+        return self.work / 'libraries'
 
     @property
     def link_folder(self):
-        return self.work / f'link-{self.variant}'
+        return self.work / 'link'
 
     @property
     def app(self):
@@ -116,12 +120,8 @@ class Config:
     def problems(self):
         """What is wrong with the values themselves, before any stage looks at files."""
         found = []
-        if self.variant not in VARIANTS:
-            found.append(f'variant is "{self.variant}"; it can be ' + ' or '.join(f'"{v}"' for v in VARIANTS))
         if not isinstance(self.jobs, int) or not 1 <= self.jobs <= 64:
             found.append('jobs must be a whole number from 1 to 64')
-        if self.libraries not in ('ready', 'build'):
-            found.append('libraries must be "ready" or "build"')
         for name in ('work', 'output'):
             if not getattr(self, name):
                 found.append(f'{name} is not set')
@@ -129,7 +129,7 @@ class Config:
             return found
         if inside(self.work, self.output) or inside(self.output, self.work):
             found.append('work and output must be two folders, neither inside the other')
-        for name in ('game_base', 'game_update', 'game_dlc', 'keys', 'firmware', 'port_source', 'deps', 'dxvk', 'vkd3d', 'fsr_sdk', 'base_tree'):
+        for name in ('game_base', 'game_update', 'game_dlc', 'keys', 'firmware', 'port_source', 'deps', 'downloads', 'dxvk', 'fsr_sdk'):
             place = getattr(self, name)
             if not place:
                 continue
@@ -191,6 +191,17 @@ def link_or_copy(source, dest):
         import shutil
         shutil.copyfile(source, new)
     os.replace(new, dest)
+
+
+def put_aside(place, log, dry_run=False):
+    """Nothing is deleted: a folder of another version, or a half-finished one, gets another name."""
+    for number in range(1, 1000):
+        aside = place.with_name(f'{place.name}-old-{number}')
+        if not aside.exists():
+            break
+    log(f'{place.name} is of another version or not finished; it goes to {aside.name}, which can be deleted')
+    if not dry_run:
+        place.rename(aside)
 
 
 # ---- is a stage up to date? -------------------------------------------------------------------------

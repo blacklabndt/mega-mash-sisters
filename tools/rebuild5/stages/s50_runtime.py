@@ -11,7 +11,7 @@ import parts
 from common import Problem
 
 NAME = 'Compile the runtime'
-OPTIONS = ('deps', 'dxvk', 'vkd3d')
+OPTIONS = ('deps',)
 MODULES = 98                        # fighter modules of the game
 
 

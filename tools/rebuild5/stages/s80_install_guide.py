@@ -8,7 +8,7 @@ import shader_common as S
 from common import Problem
 
 NAME = 'Write how to put it on the console'
-OPTIONS = ('variant', 'title_id', 'title_name', 'data_folder', 'package', 'package_full')
+OPTIONS = ('title_id', 'title_name', 'data_folder', 'package', 'package_full')
 
 
 def guide(cfg):
@@ -36,7 +36,6 @@ def size_of(path):
 
 def text(cfg, app_size, app_files, pack_size, scenes_size):
     title, data = cfg.title_id, cfg.data_folder.rstrip('/')
-    screen = common.VARIANTS[cfg.variant]
     full = cfg.package_full
     package = f"""
 ## Way B: the package
@@ -53,7 +52,10 @@ A package (`.pkg`) was not asked for. To get one, set `package = true` in the se
 """
     return f"""# Putting it on the console
 
-Title: {cfg.title_name} (`{title}`), {screen}. You need a console that starts homebrew titles, and a program that copies files to it.
+Title: {cfg.title_name} (`{title}`). You need a console that starts homebrew titles, and a program that copies files to it.
+There is one build for every screen. It puts out 3840x2160; the console makes it smaller for a screen without 4K. The size that the game draws at
+is in the settings menu (3840x2160 at the start) and changes after closing and starting the game again. Frame generation and Native AA are there too,
+both off at the start, and need a screen with 120 Hz; Native AA also needs the resolution 3840x2160.
 Close the game on the console before you copy anything.
 
 **Everything in this folder is made from your own copy of the game. It is for you alone. Never share any of it.**

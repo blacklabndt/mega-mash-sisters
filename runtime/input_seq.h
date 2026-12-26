@@ -23,6 +23,15 @@
  *                               press the keys (h ticks, 8 if not given) at once and again every
  *                               p ticks (200) until the mark has been raised; a press under way
  *                               is finished first
+ *   @leave:<lo>-<hi>[/<n>]:<keys>[/<p>[/<h>]]
+ *                               a screen a press goes on from: waits until it is there (lo..hi draw calls
+ *                               for n ticks in a row), presses the keys (h ticks), and again every p ticks
+ *                               while it is still there; ends once it has been gone for 10 ticks. A screen
+ *                               not seen for 3600 ticks is passed over
+ *   @retry:<mark>:<back>/<n>[/<times>]
+ *                               goes on when the mark has been raised; after n ticks without it, the
+ *                               sequence goes back by that many steps - <times> times at most, then on
+ *                               (none given: until the mark comes)
  * A step that waits ends on the tick its condition is met, and the next step starts on the tick
  * after. Holds are exact: "0:A/3 2:B" is A for ticks 1-3, nothing for 4-5, B for 6-13. */
 #pragma once
@@ -32,9 +41,12 @@
 enum { SEQ_STEPS = 2048, SEQ_TEXT = 48, SEQ_HOLD = 8, SEQ_RUN = 20, SEQ_PERIOD = 200 };
 #define SEQ_MAX_N 10000000L   /* (any count in a step: some 46 hours of frames) */
 
-typedef enum { SEQ_KEYS, SEQ_MARK, SEQ_DRAWS, SEQ_UNTIL, SEQ_UNTILMARK } SeqKind;
+enum { SEQ_GONE = 10, SEQ_LOST = 3600, SEQ_TELL = 600 };   /* (@leave: out of range for so long is left, never seen for so long is passed over; a wait is told every so many ticks) */
+
+typedef enum { SEQ_KEYS, SEQ_MARK, SEQ_DRAWS, SEQ_UNTIL, SEQ_UNTILMARK, SEQ_LEAVE, SEQ_RETRY } SeqKind;
 typedef struct SeqStep {
     SeqKind kind;
+    long back, times, tried;  /* RETRY: steps to go back by, how often at most (0: no end), how often so far */
     long wait, hold;          /* KEYS: ticks of nothing, then of the keys; UNTIL(MARK): wait = the period */
     long lo, hi, need;        /* DRAWS, UNTIL: lo..hi draw calls for need ticks in a row */
     uint64_t buttons;         /* the keys: NpadButton bits, and the left stick */
@@ -47,6 +59,7 @@ typedef struct Seq {
     SeqStep steps[SEQ_STEPS];
     int count, index;         /* the steps, and the one under way (count: the sequence has ended) */
     long pos, run, pressed;   /* the step's ticks so far; ticks in a row in range; the tick its last press began (0 none) */
+    long gone, presses;       /* LEAVE: ticks in a row out of range since a press; its presses so far */
     long long ticks;
     uint64_t buttons;         /* the keys of the last tick: what the poll gives the game */
     int lx, ly;

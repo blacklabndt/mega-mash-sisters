@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Links the program of the chosen variant and converts it for the PS5: work/link-<variant>/eboot.elf, not signed yet.
+"""Links the program and converts it for the PS5: work/link/eboot.elf, not signed yet.
+
+There is one program for every screen: it puts out 3840x2160, at 120 Hz where the screen has it and 60 Hz where not, and has the resolution that
+the game draws at, frame generation and Native AA in its settings menu.
 
 What goes in: the game's objects with the shared fighter code, the runtime (some files compiled again here with the options of a finished
 build), the single objects of s52, the libraries, the Vulkan driver and the SDK's libraries.
@@ -26,7 +29,7 @@ import parts
 from common import Problem
 
 NAME = 'Link the program'
-OPTIONS = ('variant', 'data_folder', 'libraries', 'deps', 'base_tree', 'objects', 'main_objects', 'sharing', 'runtime')
+OPTIONS = ('data_folder', 'deps', 'fsr_sdk', 'objects', 'main_objects', 'sharing', 'runtime')
 BATCHES = 19
 TEST_MARK = b'[autotest] hands-free test build'         # a text that only the hands-free test build has
 # Folders and titles of other builds. A program that names one of them could write into their data.
@@ -143,22 +146,19 @@ def runtime_again(cfg):
     """[(object, source below runtime/, options)]: what s50 made with plain options and what is compiled again here."""
     guard = ['-fstack-protector-strong', '-mstack-protector-guard=global']
     hle, stack = ['-DSSBU_TRACE_HLE_ENTRY'], ['-DSSBU_PS5_SIGNAL_STACK']
-    found = [('start', 'ps4/start.c', ['-DPS5_RAW_IO', f'-DSSBU_START_MARKER="{cfg.data_folder}/startup.log"']),
-             ('boot', 'ps5/boot.c', []),
-             ('host', 'host.c', ['-Dmain=ssbu_game_main', '-DSSBU_TRACE_MATCH_INPUT', *stack]),
-             ('win32', 'linux/win32.c', [*stack, *guard]),
-             ('kernel', 'kernel.c', [*stack, *guard]),
-             ('gpu_d3d11', 'gpu_d3d11.c', ['-DSSBU_TRACE_FRAME', '-DSSBU_TEST_PACING', '-DSSBU_TEST_COST', *guard]),
-             *[(n, n + '.c', hle) for n in ('hle_fs', 'hle_env', 'hle_applet', 'hle_nv')],
-             ('hle_hid', 'hle_hid.c', ['-DSSBU_TRACE_MATCH_INPUT', *hle]),
-             ('guest_memory', 'ps5/guest_memory.c', ['-DPS5_RAW_IO']),
-             ('profile', 'ps5/profile.c', [])]
-    if cfg.fg:
-        layer = ['-DPS5_FRAME_GEN', '-DPS5_NATIVE_AA']
-        found = [(n, s, [*o, *layer, '-DSSBU_TEST_1440', '-DSSBU_TEST_NATIVE_4K'] if n == 'gpu_d3d11' else o) for n, s, o in found]
-        found += [(n, n + '.c', layer) for n in ('ipc_vi', 'gpu_display', 'gpu_queue', 'hle_latency')]
-        found += [('window', 'ps4/window.c', ['-DSSBU_OUTPUT_4K'])]
-    return found
+    layer = ['-DPS5_FRAME_GEN', '-DPS5_NATIVE_AA']
+    return [('start', 'ps4/start.c', ['-DPS5_RAW_IO', f'-DSSBU_START_MARKER="{cfg.data_folder}/startup.log"']),
+            ('boot', 'ps5/boot.c', []),
+            ('host', 'host.c', ['-Dmain=ssbu_game_main', '-DSSBU_TRACE_MATCH_INPUT', *stack]),
+            ('win32', 'linux/win32.c', [*stack, *guard]),
+            ('kernel', 'kernel.c', [*stack, *guard]),
+            ('gpu_d3d11', 'gpu_d3d11.c', ['-DSSBU_TRACE_FRAME', '-DSSBU_TEST_PACING', '-DSSBU_TEST_COST', *guard, *layer, '-DSSBU_TEST_1440', '-DSSBU_TEST_NATIVE_4K']),
+            *[(n, n + '.c', hle) for n in ('hle_fs', 'hle_env', 'hle_applet', 'hle_nv')],
+            ('hle_hid', 'hle_hid.c', ['-DSSBU_TRACE_MATCH_INPUT', *hle]),
+            ('guest_memory', 'ps5/guest_memory.c', ['-DPS5_RAW_IO']),
+            ('profile', 'ps5/profile.c', []),
+            *[(n, n + '.c', layer) for n in ('ipc_vi', 'gpu_display', 'gpu_queue', 'hle_latency')],
+            ('window', 'ps4/window.c', ['-DSSBU_OUTPUT_4K'])]
 
 
 def runtime_flags(cfg):
@@ -183,13 +183,12 @@ def compile_all(cfg, log, out):
     work = [(name, [clang, *runtime_flags(cfg), *options, '-c', runtime / source, '-o', again[name]]) for name, source, options in runtime_again(cfg)]
     work.append(('crt', [clang, *plain_flags(cfg), '-std=c++20', '-fno-exceptions', '-fno-rtti', '-c', parts.vulkan(cfg) / 'tooling/native/app_crt.cpp', '-o', out / 'crt.o']))
     layer = []
-    if cfg.fg:
-        cfg.need('fsr_sdk')
-        bridge = ['-std=c++17', '-fms-extensions', '-I', dx / 'native', '-I', dx / 'native/windows', '-I', dx / 'native/directx', '-I', cfg.fsr_sdk / 'sdk/include',
-                  '-I', dx / 'vulkan/include']
-        for source, options in (('fsr31_reproject.c', ['-std=c11']), ('fsr31_coherence.c', ['-std=c11']), ('bridge/classic-bridge.cpp', bridge)):
-            layer.append(out / (Path(source).stem + '.o'))
-            work.append((Path(source).stem, [clang, '-w', *plain_flags(cfg), *options, '-c', runtime / 'ps5/fg' / source, '-o', layer[-1]]))
+    # SWAP_IMAGES: the driver's swap chain with four images on a 120 Hz output (with the wrap of wsi_CreateSwapchainKHR in wrapped)
+    bridge = ['-std=c++17', '-fms-extensions', '-DSWAP_IMAGES', '-I', dx / 'native','-I', dx / 'native/windows', '-I', dx / 'native/directx', '-I', parts.fsr_sdk(cfg) / 'include',
+              '-I', dx / 'vulkan/include']
+    for source, options in (('fsr31_reproject.c', ['-std=c11']), ('fsr31_coherence.c', ['-std=c11']), ('bridge/classic-bridge.cpp', bridge)):
+        layer.append(out / (Path(source).stem + '.o'))
+        work.append((Path(source).stem, [clang, '-w', *plain_flags(cfg), *options, '-c', runtime / 'ps5/fg' / source, '-o', layer[-1]]))
 
     def one(job):
         common.run(cfg, log, job[1], cwd=None if cfg.dry_run else out, name=f'compile-{job[0]}', quiet=True)
@@ -199,7 +198,7 @@ def compile_all(cfg, log, out):
     else:
         with ThreadPoolExecutor(cfg.jobs) as pool:
             list(pool.map(one, work))
-        log(f'{len(work)} files compiled for this variant')
+        log(f'{len(work)} files compiled for the link')
     return again, layer
 
 
@@ -212,12 +211,21 @@ def response(path, values):
 def wrapped(cfg):
     names = ('pthread_create pthread_join pthread_detach fclose fflush malloc calloc realloc free posix_memalign aligned_alloc memalign malloc_usable_size '
              'reallocf reallocarray getline getdelim exit _exit abort').split()
-    host = cfg.source_tree / 'runtime/host.c'
-    if cfg.dry_run and not host.is_file():
-        pass                            # not unpacked yet
-    elif '__wrap_fprintf' in host.read_text(encoding='utf-8', errors='replace'):        # the log is written off the frame threads
+    runtime = cfg.source_tree / 'runtime'
+
+    def has(file, text):
+        """Whether the source replaces the function. A wrap without its replacement would stop the link."""
+        if cfg.dry_run and not (runtime / file).is_file():
+            return False                # not unpacked yet
+        return text in (runtime / file).read_text(encoding='utf-8', errors='replace')
+    if has('host.c', '__wrap_fprintf'):                                 # the log is written off the frame threads
         names += 'fprintf vfprintf printf vprintf fputs fputc putc puts putchar fwrite perror'.split()
-    return names + (['sceVideoOutWaitVblank', 'sceVideoOutConfigureOutput'] if cfg.fg else [])                       # these two are in cs37.o
+    if has('gpu_d3d11.c', '#include "ps5/late_write.h"'):                      # the driver's shader cache is written in batches, off the frame threads
+        names += 'foz_prepare foz_destroy foz_read_entry foz_write_entry open write pwrite rename fsync'.split()
+    names += ['sceVideoOutWaitVblank', 'sceVideoOutConfigureOutput']    # these two are in cs37.o
+    if has('ps5/fg/bridge/classic-bridge.inc', '__wrap_wsi_CreateSwapchainKHR'):        # four swap chain images at 120 Hz
+        names.append('wsi_CreateSwapchainKHR')
+    return names
 
 
 def stubs(cfg, log, out):
@@ -243,7 +251,7 @@ def linker_line(cfg, out, objects, imports):
     if not cfg.dry_run:
         common.write_new(out / 'local.map', '{ local: ' + '; '.join(bind + absent) + '; };\n')
         common.write_new(out / 'application.ld', 'INCLUDE ps5-pie-unwind.ld\nPROVIDE_HIDDEN(__text_start = ADDR(.text));\n')
-    archives = [parts.library_tree(cfg) / a for a in [*parts.ARCHIVES, *parts.OTHER_ARCHIVES]]
+    archives = [cfg.library_folder / a for a in [*parts.ARCHIVES, *parts.OTHER_ARCHIVES]]
     return ['-m', 'elf_x86_64', '-pie', '--eh-frame-hdr', '-z', 'max-page-size=0x4000', '-mllvm', '-emulated-tls', '--hash-style=gnu',
             '-L', vk / 'tooling/psbc', '-T', out / 'application.ld', '-L', vk / 'tooling/native', '-L', lib,
             *['--wrap=' + s for s in wrapped(cfg)], *[f'--defsym={s}=ps5_{s}' for s in bind], *[f'--defsym={s}=0' for s in absent],
@@ -307,7 +315,7 @@ def run(cfg, log):
         raise Problem(wrong)
     out = common.own(cfg, cfg.link_folder)
     if cfg.dry_run:
-        log(f'would link the {cfg.variant} variant ({common.VARIANTS[cfg.variant]}) in {out}')
+        log(f'would link the program in {out}')
         compile_all(cfg, log, out)
         imports = stubs(cfg, log, out) + import_libraries(cfg)
         words = linker_line(cfg, out, '@' + str(out / 'objects.rsp'), imports)
@@ -349,7 +357,7 @@ def run(cfg, log):
     log(f'{size:,} bytes to load, {common.LOAD_LIMIT - size:,} under the limit')
     source = common.read_json(cfg.work / 'source.json') or {}
     common.write_json(out / 'link.json', {
-        'variant': cfg.variant, 'fg': cfg.fg, 'autotest': False, 'data_folder': cfg.data_folder, 'load_bytes': size, 'limit': common.LOAD_LIMIT,
+        'autotest': False, 'data_folder': cfg.data_folder, 'load_bytes': size, 'limit': common.LOAD_LIMIT,
         'program_bytes': (out / 'eboot.elf').stat().st_size, 'source_commit': source.get('commit'), 'source_date': source.get('date'),
         'imports': needed, 'segments': common.segments(out / 'eboot.elf'), 'single_objects': {o['name']: o['sha256'] for o in single}})
 
@@ -365,7 +373,7 @@ def check(cfg):
         return [wrong]
     out, known = cfg.link_folder, common.read_json(cfg.link_folder / 'link.json')
     if not known or not (out / 'eboot.elf').is_file():
-        return [f'the {cfg.variant} variant has not been linked']
+        return ['the program has not been linked']
     if known['data_folder'] != cfg.data_folder:
         return [f'the program was linked for {known["data_folder"]}, not for {cfg.data_folder}']
     if (out / 'eboot.elf').stat().st_size != known['program_bytes']:

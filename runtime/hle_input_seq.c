@@ -111,6 +111,27 @@ static const char *step(Parse *t, SeqStep *st) {
     } else if (starts(t, "@draws:")) {
         st->kind = SEQ_DRAWS;
         if ((e = range(t, st))) return e;
+    } else if (starts(t, "@leave:")) {
+        st->kind = SEQ_LEAVE;
+        if ((e = range(t, st))) return e;
+        if (!take(t, ':')) return "expected ':' and the keys after the range";
+        if ((e = keys(t, st))) return e;
+        st->wait = SEQ_PERIOD;
+        if (take(t, '/')) {
+            if (!number(t, &st->wait)) return "expected a period in ticks after '/'";
+            if ((e = hold(t, &st->hold))) return e;
+        }
+        if (st->wait <= st->hold) return "the period must be longer than the hold";
+    } else if (starts(t, "@retry:")) {
+        st->kind = SEQ_RETRY;
+        const char *colon = NULL;   /* (as @untilmark's) */
+        for (const char *c = t->p; c < t->end; c++) if (*c == ':') colon = c;
+        if (!colon || colon == t->p) return "expected @retry:<mark>:<back>/<n>";
+        memcpy(st->mark, t->p, (size_t)(colon - t->p));
+        t->p = colon + 1;
+        if (!number(t, &st->back) || st->back < 1) return "expected how many steps to go back by, 1 or more";
+        if (!take(t, '/') || !number(t, &st->wait) || st->wait < 1) return "expected '/' and the ticks to wait";
+        if (take(t, '/') && (!number(t, &st->times) || st->times < 1)) return "expected how often, 1 or more, after '/'";
     } else if (*t->p == '@') {
         st->kind = SEQ_MARK;
         memcpy(st->mark, t->p + 1, n - 1);
@@ -134,7 +155,7 @@ static const char *step(Parse *t, SeqStep *st) {
 static void begin(Seq *s, int i) {   /* (steps of no ticks at all are passed over) */
     while (i < s->count && s->steps[i].kind == SEQ_KEYS && s->steps[i].wait + s->steps[i].hold == 0) i++;
     s->index = i;
-    s->pos = s->run = s->pressed = 0;
+    s->pos = s->run = s->pressed = s->gone = s->presses = 0;
 }
 
 int seq_parse(Seq *s, const char *text, char *why, size_t why_size) {
@@ -156,6 +177,7 @@ int seq_parse(Seq *s, const char *text, char *why, size_t why_size) {
         memcpy(st->text, start, n);
         Parse t = {start, p};
         const char *e = step(&t, st);
+        if (!e && st->kind == SEQ_RETRY && st->back >= s->count) e = "goes back past the first step";
         if (e) { snprintf(why, why_size, "step %d (%s): %s", s->count, st->text, e); return -1; }
     }
     begin(s, 0);
@@ -215,7 +237,43 @@ int seq_tick(Seq *s, long draws, SeqSeenFn *seen, void *user) {
         press = pressing;
         break;
     }
+    case SEQ_LEAVE: {   /* (a press a slow load swallowed is made again: the steps after it would act on the wrong screen) */
+        int pressing = s->pressed && p - s->pressed < st->hold;
+        s->run = in_range ? s->run + 1 : 0;
+        s->gone = in_range || pressing || !s->pressed ? 0 : s->gone + 1;
+        if (s->gone >= SEQ_GONE) {
+            done = 1;
+            say(s, "left after %ld press%s (now %ld draw calls)", s->presses, s->presses == 1 ? "" : "es", draws);
+        } else if (!s->pressed && !s->run && p >= SEQ_LOST) {
+            done = 1;
+            say(s, "NOT SEEN for %ld ticks (now %ld draw calls), passed over", p, draws);
+        } else if (!pressing && in_range && (s->pressed ? p - s->pressed >= st->wait : s->run >= st->need)) {
+            s->pressed = p;
+            pressing = 1;
+            if (++s->presses == 1) say(s, "keys for %ld ticks (%ld draw calls)", st->hold, draws);
+            else say(s, "REPEAT: still there %ld ticks later (%ld draw calls), press %ld", st->wait, draws, s->presses);
+        }
+        press = pressing;
+        break;
     }
+    case SEQ_RETRY:
+        if ((done = seen && seen(st->mark, user))) {
+            say(s, "%s seen, %ld repeats", st->mark, st->tried);
+            st->tried = 0;
+        } else if (p >= st->wait && st->times && st->tried >= st->times) {
+            say(s, "%s still not seen after %ld repeats, going on", st->mark, st->tried);
+            st->tried = 0;
+            done = 1;
+        } else if (p >= st->wait) {
+            st->tried++;
+            say(s, "REPEAT: %s not seen, back by %ld steps (time %ld)", st->mark, st->back, st->tried);
+            begin(s, s->index - (int)st->back);
+            return 1;
+        }
+        break;
+    }
+    if ((st->kind == SEQ_DRAWS || st->kind == SEQ_LEAVE) && !s->said[0] && !s->pressed && p % SEQ_TELL == 0)
+        say(s, "waiting for %ld..%ld draw calls for %ld ticks (now %ld)", st->lo, st->hi, p, draws);
     if (press) { s->buttons = st->buttons; s->lx = st->lx; s->ly = st->ly; }
     if (done) begin(s, s->index + 1);
     return s->said[0] != 0;

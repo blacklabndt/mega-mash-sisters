@@ -29,17 +29,86 @@ char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for 
 #include <ps5platform/kernel.h>
 unsigned long long rt_ps4_mapped_bytes(void);
 unsigned long long rt_ps4_failed_maps(void);
+int game_battle_on(void);   /* hle_fight_test.c */
+size_t ps5p_heap_count_in_use(void);   /* ps5/sdk-heap/heap.c */
+#include "ps5/diag_cost.h"
+/* The memory report, once a second. The bytes in use are the heap's running total. They were counted block by block before,
+ * 13 to 24 ms each time and longer the more shaders were made, while an arena's allocations waited: the renderer among them,
+ * so pictures came late. SSBU_HEAP_SAMPLE, for diagnosis: 1 counts them as before, each second (the line then has both),
+ * 2 the same but no report during a fight, 3 no report during a fight and nothing counted. */
+/* SSBU_SENSORS=1: the console's temperatures and the processor's clock, every ten seconds. Only with the switch: the SDK has these
+ * functions' names in its libkernel stub but in no header, so what they take is [ASSUMED], and a console may refuse them. Found by
+ * name while running; one that is missing or fails is not asked again. */
+int sceKernelDlsym(int module, const char *name, void **address);
+static void sample_sensors(void) {
+    static int on = -1, bad_cpu, bad_soc;
+    static unsigned turn;
+    static int (*cpu_temp)(int *), (*soc_temp)(int, int *);
+    static long (*cpu_hz)(void);
+    if (on < 0) {
+        const char *set = getenv("SSBU_SENSORS");
+        on = set && *set == '1';
+        if (on) {
+            const int kernel = 0x2001;   /* (libkernel's handle in every process [ASSUMED]) */
+            int a = sceKernelDlsym(kernel, "sceKernelGetCpuTemperature", (void **)&cpu_temp);
+            int b = sceKernelDlsym(kernel, "sceKernelGetSocSensorTemperature", (void **)&soc_temp);
+            int c = sceKernelDlsym(kernel, "sceKernelGetCpuFrequency", (void **)&cpu_hz);
+            if (a < 0) cpu_temp = NULL;
+            if (b < 0) soc_temp = NULL;
+            if (c < 0) cpu_hz = NULL;
+            fprintf(stderr, "[sensors] cpu_temperature %#x soc_temperature %#x cpu_frequency %#x\n", (unsigned)a, (unsigned)b, (unsigned)c);
+        }
+    }
+    if (!on || turn++ % 10) return;
+    int cpu[16] = {0}, soc[16] = {0};   /* (room to spare, should they write more than a number) */
+    if (cpu_temp && !bad_cpu) bad_cpu = cpu_temp(cpu);
+    if (soc_temp && !bad_soc) bad_soc = soc_temp(0, soc);
+    fprintf(stderr, "[sensors] cpu_c=%d rc=%#x soc_c=%d rc=%#x cpu_hz=%ld\n", cpu[0], (unsigned)bad_cpu, soc[0], (unsigned)bad_soc, cpu_hz ? cpu_hz() : 0);
+}
 static void sample_title_heap(void) {
+    sample_sensors();
+    static int mode = -1, fought;
+    static unsigned left_out, reports;
+    static unsigned long long kernel_sum, heap_sum, kernel_max, heap_max;
+    if (mode < 0) {
+        const char *set = getenv("SSBU_HEAP_SAMPLE");
+        mode = set && *set ? atoi(set) : 0;
+        fprintf(stderr, "[heap-report] in use: %s; in a fight: %s\n", mode == 1 || mode == 2 ? "counted, every block (slow)" : "running total", mode == 2 || mode == 3 ? "none" : "as outside");
+    }
+    int fight = game_battle_on() != 0;
+    if (fight != fought) {
+        fprintf(stderr, "[heap-report] %s: reports=%u left_out=%u kernel_us mean=%llu max=%llu, heap_us mean=%llu max=%llu\n",
+                fight ? "fight starts, before it" : "fight over, during it", reports, left_out, reports ? kernel_sum / reports : 0, kernel_max,
+                reports ? heap_sum / reports : 0, heap_max);
+        fought = fight;
+        left_out = reports = 0;
+        kernel_sum = heap_sum = kernel_max = heap_max = 0;
+    }
+    if (fight && (mode == 2 || mode == 3)) { left_out++; return; }
+    const int counted = mode == 1 || mode == 2;
+    unsigned long long t0 = rt_clock_ns(), t1, t2;
     struct ps5_heap_stats s;
     ps5_heap_stats(&s);
+    size_t in_use = counted ? ps5p_heap_count_in_use() : s.in_use_bytes;
+    t1 = rt_clock_ns();
     size_t flexible = 0, direct = 0;
     int64_t start = 0;
     int flex_rc = sceKernelAvailableFlexibleMemorySize(&flexible);
     int direct_rc = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0, &start, &direct);
-    fprintf(stderr, "[memory] guest_mapped=%llu failed_maps=%llu flexible_available=%zu rc=%d direct_extent=%zu rc=%d\n",
-            rt_ps4_mapped_bytes(), rt_ps4_failed_maps(), flexible, flex_rc, direct, direct_rc);
-    fprintf(stderr, "[heap] mapped_bytes=%zu in_use_bytes=%zu peak_bytes=%zu segments=%u\n",
-            s.mapped_bytes, s.in_use_bytes, s.peak_bytes, s.segments);
+    t2 = rt_clock_ns();
+    diag_note("heap", t1 - t0);
+    diag_note("memory", t2 - t1);
+    unsigned long long heap_us = (t1 - t0) / 1000, kernel_us = (t2 - t1) / 1000;
+    reports++;
+    heap_sum += heap_us;
+    kernel_sum += kernel_us;
+    if (heap_us > heap_max) heap_max = heap_us;
+    if (kernel_us > kernel_max) kernel_max = kernel_us;
+    fprintf(stderr, "[memory] guest_mapped=%llu failed_maps=%llu flexible_available=%zu rc=%d direct_extent=%zu rc=%d took_us=%llu\n",
+            rt_ps4_mapped_bytes(), rt_ps4_failed_maps(), flexible, flex_rc, direct, direct_rc, kernel_us);
+    /* (in_use_bytes is the running total, a little under the count: in_use_is says which; the rest as ever) */
+    fprintf(stderr, "[heap] mapped_bytes=%zu in_use_bytes=%zu peak_bytes=%zu segments=%u took_us=%llu in_use_is=%s running_total=%zu\n",
+            s.mapped_bytes, in_use, s.peak_bytes, s.segments, heap_us, counted ? "counted" : "running_total", s.in_use_bytes);
 }
 #endif
 #ifdef _WIN32
@@ -1811,11 +1880,59 @@ __attribute__((weak)) int __real_fputs(const char *, FILE *);
 __attribute__((weak)) int __real_fputc(int, FILE *);
 __attribute__((weak)) size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 
-/* 0: not had in a second (its owner is stopped), or this thread has it already (a signal came inside) */
+/* ps5/diag_cost.h: what the diagnostics take of the threads a picture waits for */
+static pthread_t diag_thread[2];   /* DIAG_DRAW's and DIAG_PRESENT's */
+static struct { u64 ns, worst; char name[24]; } diag_of[DIAG_ROLES];
+static u64 diag_lines, diag_between, diag_between_most;
+void diag_role(int role) {
+    pthread_t me = pthread_self();
+    if (__atomic_load_n(&diag_thread[role], __ATOMIC_RELAXED) != me) __atomic_store_n(&diag_thread[role], me, __ATOMIC_RELAXED);
+}
+static int diag_who(void) {
+    pthread_t me = pthread_self();
+    return me == __atomic_load_n(&diag_thread[DIAG_DRAW], __ATOMIC_RELAXED) ? DIAG_DRAW :
+           me == __atomic_load_n(&diag_thread[DIAG_PRESENT], __ATOMIC_RELAXED) ? DIAG_PRESENT : DIAG_OTHER;
+}
+void diag_note(const char *what, unsigned long long ns) {   /* (what: a name, or a line that starts with one in brackets) */
+    int who = diag_who();
+    __atomic_add_fetch(&diag_of[who].ns, ns, __ATOMIC_RELAXED);
+    if (who != DIAG_OTHER) __atomic_add_fetch(&diag_between, ns, __ATOMIC_RELAXED);
+    if (ns <= __atomic_load_n(&diag_of[who].worst, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&diag_of[who].worst, ns, __ATOMIC_RELAXED);
+    char *to = diag_of[who].name;   /* (two others at once may mix their names: a name only) */
+    int i = 0;
+    if (*what == '[') what++;
+    for (; i < (int)sizeof diag_of[who].name - 1 && what[i] > ' ' && what[i] != ']'; i++) to[i] = what[i];
+    to[i] = 0;
+}
+void diag_frame(unsigned long long frame) {
+    u64 between = __atomic_exchange_n(&diag_between, 0, __ATOMIC_RELAXED);
+    if (between > diag_between_most) diag_between_most = between;
+    if (frame % 300) return;
+    struct { u64 ns, worst; char name[24]; } of[DIAG_ROLES];
+    for (int i = 0; i < DIAG_ROLES; i++) {
+        of[i].ns = __atomic_exchange_n(&diag_of[i].ns, 0, __ATOMIC_RELAXED);
+        of[i].worst = __atomic_exchange_n(&diag_of[i].worst, 0, __ATOMIC_RELAXED);
+        memcpy(of[i].name, diag_of[i].name, sizeof of[i].name);
+        of[i].name[sizeof of[i].name - 1] = 0;
+        if (!of[i].worst) strcpy(of[i].name, "none");
+    }
+    int w = of[DIAG_PRESENT].worst > of[DIAG_DRAW].worst ? DIAG_PRESENT : DIAG_DRAW;
+    fprintf(stderr, "[diag-cost] frame=%llu draw_us=%llu present_us=%llu frame_max_us=%llu worst_us=%llu worst=%s on=%s other_us=%llu other_max_us=%llu other=%s lines=%llu\n",
+            frame, of[DIAG_DRAW].ns / 1000, of[DIAG_PRESENT].ns / 1000, diag_between_most / 1000, of[w].worst / 1000, of[w].name,
+            w == DIAG_DRAW ? "draw" : "present", of[DIAG_OTHER].ns / 1000, of[DIAG_OTHER].worst / 1000, of[DIAG_OTHER].name,
+            __atomic_exchange_n(&diag_lines, 0, __ATOMIC_RELAXED));
+    diag_between_most = 0;
+}
+
+/* 0: not had in a second (its owner is stopped; the threads a picture waits for: a few ms), or this thread has it already
+ * (a signal came inside) */
 static int log54_lock(void) {
     pthread_t me = pthread_self();
     if (__atomic_load_n(&log54_owner, __ATOMIC_RELAXED) == me) return 0;
-    for (int i = 0; i < 20000; i++) {
+    int tries = 20000;
+    for (int i = 0; i < tries; i++) {
+        if (i == 200 && diag_who() != DIAG_OTHER) tries = 240;   /* (that line is left out and counted: dropped=) */
         pthread_t none = 0;
         if (__atomic_compare_exchange_n(&log54_owner, &none, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
         if (i > 200) usleep(50); else __builtin_ia32_pause();
@@ -1852,6 +1969,7 @@ static int log54_put(const char *text, size_t n) {
 
 int __wrap_vfprintf(FILE *f, const char *fmt, va_list ap) {
     if (!log54_takes(f)) return __real_vfprintf(f, fmt, ap);
+    const u64 begun = rt_clock_ns();
     char small[1024], *text = small;   /* (a crash report's pieces fit: no heap then) */
     va_list again;
     va_copy(again, ap);
@@ -1863,6 +1981,8 @@ int __wrap_vfprintf(FILE *f, const char *fmt, va_list ap) {
     }
     va_end(again);
     if (n > 0 && !log54_put(text, (size_t)have)) (void)__real_fwrite(text, 1, (size_t)have, f);
+    __atomic_add_fetch(&diag_lines, 1, __ATOMIC_RELAXED);
+    if (n > 0) diag_note(text, rt_clock_ns() - begun);
     if (text != small) free(text);
     return n;
 }
@@ -1882,11 +2002,15 @@ int __wrap_printf(const char *fmt, ...) {
     return n;
 }
 size_t __wrap_fwrite(const void *p, size_t size, size_t count, FILE *f) {
-    if (!log54_takes(f) || !log54_put(p, size * count)) return __real_fwrite(p, size, count, f);
+    const u64 begun = log54_takes(f) ? rt_clock_ns() : 0;
+    if (!begun || !log54_put(p, size * count)) return __real_fwrite(p, size, count, f);
+    diag_note("fwrite", rt_clock_ns() - begun);
     return size ? count : 0;
 }
 int __wrap_fputs(const char *text, FILE *f) {
-    if (!log54_takes(f) || !log54_put(text, strlen(text))) return __real_fputs(text, f);
+    const u64 begun = log54_takes(f) ? rt_clock_ns() : 0;
+    if (!begun || !log54_put(text, strlen(text))) return __real_fputs(text, f);
+    diag_note("fputs", rt_clock_ns() - begun);
     return 1;
 }
 int __wrap_fputc(int c, FILE *f) {
@@ -1961,6 +2085,7 @@ static void log54_finish(void) {
 
 static void log54_start(void) {
     if (!__real_vfprintf || !__real_fputs || !__real_fputc || !__real_fwrite) { fprintf(stderr, "[log54] off: the link has no print wraps\n"); return; }
+    (void)rt_clock_ns();   /* (its first use prints a line, and a print asks it for the time: so before prints come here) */
     fflush(stdout);
     fflush(stderr);
     log54_disk = open(SSBU_GAME_DATA_DIRECTORY "/ssbu.log", O_WRONLY | O_APPEND);

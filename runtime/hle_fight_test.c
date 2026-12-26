@@ -90,6 +90,35 @@ static volatile LONG fight_flag;
 /* (the frame line, below: a fight has ended since its fighters were listed - the next fighter seen starts the next fight) */
 static volatile LONG fight_ended;
 int game_fight_on(void) { return (int)fight_flag; }
+/* From a fight's first battle frame - the fighters' entrance, seconds before the ready-go game_fight_on goes by - until the
+ * ready-go is cleared (gpu_scene_warm.h). A fighter not seen since the last fight ended starts it. */
+#define BATTLE_ENTRANCE 1800   /* frames without a ready-go after which it was no fight after all */
+static volatile LONG battle_flag;
+int game_battle_on(void) { return (int)(battle_flag | fight_flag); }
+#if defined(SSBU_PS5) && !defined(PS5_NO_SCENE_WARM)
+static volatile u64 battle_seen[16];
+static volatile LONG battle_nseen, battle_next = 1;   /* (next: the last one is over, or there was none) */
+static LONG battle_waited;
+static void battle_line(Cpu *c, const u64 args[8], void *unused) {
+    (void)args; (void)unused;
+    u64 agent = c->x[0], boma = agent ? ld64(agent + 0x40) : 0;
+    if (!boma || ld32(boma + 8) >> 28 != 0) return;   /* (as frame_line: fighters only) */
+    LONG n = battle_nseen;
+    for (LONG i = 0; i < n; i++) if (battle_seen[i] == boma) return;
+    static SRWLOCK adding = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&adding);
+    int first = battle_next != 0;
+    if (first) { battle_next = 0; battle_nseen = 0; }
+    if (battle_nseen < 16) { battle_seen[battle_nseen] = boma; InterlockedIncrement(&battle_nseen); }
+    ReleaseSRWLockExclusive(&adding);
+    if (first) { battle_waited = 0; InterlockedExchange(&battle_flag, 1); }
+}
+static void battle_frame_end(LONG was, LONG on) {
+    if (was && !on) { battle_flag = 0; battle_next = 1; }
+    else if (on) battle_waited = 0;
+    else if (battle_flag && ++battle_waited > BATTLE_ENTRANCE) { battle_flag = 0; battle_next = 1; }
+}
+#endif
 int rb_ra_predicting(void);   /* (hle_rb_core.c: a run-ahead frame, thrown away at the load) */
 static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     (void)c; (void)args; (void)unused;
@@ -97,6 +126,9 @@ static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     /* (only a ready-go that stays cleared ends the fight: one cleared on a predicted frame, or by a "GAME!" a rollback
      * undoes, is set again at the next frame end and takes the end back) */
     if (rb_ra_predicting()) return;
+#if defined(SSBU_PS5) && !defined(PS5_NO_SCENE_WARM)
+    battle_frame_end(was, on);
+#endif
 #ifdef SSBU_AUTOTEST   /* (ps5/autotest: a mark at each fight's end too, for a sequence that waits for the results) */
     if (was && !on) {
         static int ends;
@@ -427,6 +459,9 @@ static void record_after(Cpu *c, const u64 args[8], void *ctx) {
     fprintf(stderr, "[fight] debug match: player %d: screen choice %llx type %u -> record: ui_chara %llx, fighter kind %d, type %u, "
             "colour %u, cpu level %u\n", idx, (unsigned long long)record_was, record_type_was, (unsigned long long)ld64(rec), (int)(i8)ld8(rec + 8),
             ld8(rec + 0xa), ld8(rec + 0x19), ld8(rec + 0x79));
+#ifdef SSBU_AUTOTEST   /* (the fighter screen was left for a match: autotest.c's script presses PLUS again until then) */
+    if (idx == 0) input_seq_mark("matchset");
+#endif
 }
 
 /* ---- SSBU_DEBUG_END --------------------------------------------------------------------- */
@@ -551,6 +586,9 @@ void test_fight_start(void) {
     }
     if (det) frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST, NULL, frame_end_hook, NULL);
     frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST, NULL, fight_flag_hook, NULL);   /* (game_fight_on, always) */
+#if defined(SSBU_PS5) && !defined(PS5_NO_SCENE_WARM)
+    frame_hook_add(FRAME_HOOK_LINE, FRAME_ORDER_FIGHT_TEST, battle_line, NULL, NULL);   /* (game_battle_on) */
+#endif
     frame_hook_add(FRAME_HOOK_RECORD, FRAME_ORDER_FIGHT_TEST + 50, NULL, shaders_record, NULL);   /* (the match's pipelines, always) */
     frame_hook_add(FRAME_HOOK_END, FRAME_ORDER_FIGHT_TEST + 50, NULL, shaders_end, NULL);
     if (det && !(det_off & DET_OFF_STEPS)) input_seq_set_steps(seq_steps);

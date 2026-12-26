@@ -4,7 +4,9 @@
  * A match's frame: lm_view finds the scene's camera, lm_before resolves AA (or copies the scene) at the first HUD draw,
  * lm_after sees the final draw, shrinks the picture and dispatches the interpolation, lm_present / lm_real / lm_return
  * are the real picture's present, and lm_midpoint (vsync thread, renderer's lock) presents the generated one.
- * The game must draw at 3840x2160 (render scale 2), or nothing is found and only real pictures are shown.
+ * The game draws its 1920x1080 at lm_w x lm_h: 3840x2160, 2560x1440 or 1920x1080 (ps5/resolution.h). The interpolation works
+ * at 1920x1080 in each case, and its picture is made at lm_w x lm_h and scaled to the output as the game's own (scale.h).
+ * Native AA works at 3840x2160 only: its textures and its resolve (bridge/classic-bridge.cpp, fsr/aa.cpp) have that size.
  *
  * PS5_FRAME_GEN=0 leaves out the menu's frame generation, PS5_NATIVE_AA adds its AA (see layer_menu.h). */
 #ifndef SSBU_TEST_COST
@@ -16,6 +18,7 @@
 #define LM_KEY_AA "native_aa"
 unsigned lm_probe_lead(void){return 500;}
 #include "shaders/reduce-shader.h"
+#include "shaders/reduce_any.h"
 #include "fsr31_reproject.h"
 #include "fsr31_bridge.h"
 extern PFN_vkGetInstanceProcAddr dxvk_ps4_vk_get_instance_proc_addr(void);
@@ -89,7 +92,7 @@ static int lag_prepare(void){
  if(lag_bad||!final_tex)return 0;
  D3D11_TEXTURE2D_DESC desc;
  ID3D11Texture2D_GetDesc(final_tex,&desc);
- if(desc.Width!=3840||desc.Height!=2160||desc.SampleDesc.Count!=1)return 0;
+ if(desc.Width!=lm_w||desc.Height!=lm_h||desc.SampleDesc.Count!=1)return 0;
  desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;desc.MiscFlags=0;
  D3D11_SHADER_RESOURCE_VIEW_DESC sd;
  ID3D11ShaderResourceView_GetDesc(final_srv,&sd);
@@ -151,15 +154,18 @@ static int lm_init(void){
     if(FAILED(ID3D11Device_CreateTexture2D(dev,&d,NULL,&lm.depth)))return 0;
     if(FAILED(ID3D11Device_CreateUnorderedAccessView(dev,(ID3D11Resource*)lm.motion,NULL,&lm.uav[0])))return 0;
     if(FAILED(ID3D11Device_CreateUnorderedAccessView(dev,(ID3D11Resource*)lm.depth,NULL,&lm.uav[1])))return 0;
-    d.Width=3840;d.Height=2160;d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.Width=lm_w;d.Height=lm_h;d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
     if(FAILED(ID3D11Device_CreateTexture2D(dev,&d,NULL,&lm.scene))||FAILED(ID3D11Device_CreateTexture2D(dev,&d,NULL,&lm.color)))return 0;
+    d.Width=3840;d.Height=2160;   /* (what is shown) */
     for(int i=0;i<3;i++){
         if(FAILED(ID3D11Device_CreateTexture2D(dev,&d,NULL,&slots_fg[i].tex)))return 0;
     }
-    d.Height=48;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.Usage=D3D11_USAGE_STAGING;
+    d.Width=lm_w;d.Height=48;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.Usage=D3D11_USAGE_STAGING;
     if(FAILED(ID3D11Device_CreateTexture2D(dev,&d,NULL,&lm.read)))return 0;
     if(FAILED(ID3D11Device_CreateBuffer(dev,&bd,NULL,&lm.cb)))return 0;
-    if(FAILED(ID3D11Device_CreateComputeShader(dev,reduced_shader,sizeof reduced_shader,NULL,&lm.shader)))return 0;
+    /* (motion and depth are 1920x1080 whatever the depth it is made from: the interpolation runs at that size) */
+    if(FAILED(lm_small()?ID3D11Device_CreateComputeShader(dev,reduced_any_shader,sizeof reduced_any_shader,NULL,&lm.shader)
+                        :ID3D11Device_CreateComputeShader(dev,reduced_shader,sizeof reduced_shader,NULL,&lm.shader)))return 0;
     const char* why=NULL;
     Fsr31bCreateInfo info={dev,dxvk_ps4_vk_get_instance_proc_addr(),50};
     lm.bridge=fsr31b_create(&info,&why);
@@ -172,7 +178,7 @@ static int lm_init(void){
 extern void fg57_report(unsigned);   /* FG57 */
 extern unsigned d_budget(Fsr31Bridge*,unsigned,unsigned,int);
 static void lm_view(int minus_one,float zmin,float zmax,Surface *c,Surface *z,u64 va,unsigned bytes){
-    if((!fg_state.requested&&!aa_requested)||menu_is_open()||lm.found||!c||!z||!z->srv||c->format!=0xd1||z->hw!=3840||z->hh!=2160||bytes<320||!va)return;
+    if((!fg_state.requested&&!aa_requested)||menu_is_open()||lm.found||!c||!z||!z->srv||c->format!=0xd1||z->hw!=lm_w||z->hh!=lm_h||bytes<320||!va)return;
     if(fabsf(zmin)>0.0001f||fabsf(zmax-1)>0.0001f)return;
     if(lm.va==va||lm.attempt>=12)return;
     lm.va=va;lm.attempt++;
@@ -212,6 +218,7 @@ typedef struct { ID3D11Query *q[3]; unsigned id,state; u64 cpu; } PipeSample;
 static PipeSample psamp[5];
 static u64 motion_cpu[3],output_cpu[3];
 static unsigned motion_serial[3];
+static u64 pipe_fixed_us;static unsigned pipe_fixed_n;   /* (k=1 since the last [pace-check], miss.h) */
 static void pipe_begin(unsigned k,unsigned id){
     if(id%31)return;
     PipeSample *p=&psamp[k];
@@ -236,6 +243,7 @@ static void pipe_begin(unsigned k,unsigned id){
             fprintf(stderr,"[cal-edge] id=%u side=%u tick=%llu hz=%llu\n",p->id,k,(unsigned long long)t[k==1],(unsigned long long)dj.Frequency);
         if(k==4&&!dj.Disjoint&&dj.Frequency&&t[1]>=t[0])fprintf(stderr,"[split-clock] id=%u a=%llu b=%llu hz=%llu\n",p->id,(unsigned long long)t[0],(unsigned long long)t[1],(unsigned long long)dj.Frequency);
         if(!dj.Disjoint&&dj.Frequency&&t[1]>=t[0])fprintf(stderr,"[pipe] id=%u k=%u us=%llu cpu=%llu\n",p->id,k,(unsigned long long)((t[1]-t[0])*1000000/dj.Frequency),(unsigned long long)p->cpu);
+        if(k==1&&!dj.Disjoint&&dj.Frequency&&t[1]>=t[0]){pipe_fixed_us+=(t[1]-t[0])*1000000/dj.Frequency;pipe_fixed_n++;}
         p->state=1;
     }
     if(!id||p->state!=1)return;
@@ -271,7 +279,7 @@ static ID3D11ShaderResourceView *linear23(Surface *hud,Surface **outputs){
     for(int n=0;n<8;n++)if(outputs[n]&&outputs[n]->tex==hud->tex)return NULL;
     D3D11_TEXTURE2D_DESC t;
     ID3D11Texture2D_GetDesc(hud->tex,&t);
-    if(t.Width!=3840||t.Height!=2160||t.ArraySize!=1||t.MipLevels!=1||
+    if(t.Width!=lm_w||t.Height!=lm_h||t.ArraySize!=1||t.MipLevels!=1||
        t.SampleDesc.Count!=1||t.SampleDesc.Quality||
        (t.Format!=DXGI_FORMAT_R8G8B8A8_TYPELESS&&t.Format!=DXGI_FORMAT_R8G8B8A8_UNORM))return NULL;
     ID3D11ShaderResourceView *view=surface_srv(hud,0);
@@ -283,11 +291,19 @@ static ID3D11ShaderResourceView *linear23(Surface *hud,Surface **outputs){
     ID3D11ShaderResourceView_AddRef(view);
     return view;
 }
+/* SSBU_FG_SAMPLE=1: every 1200th generated picture, 16 lines of it, of the scene and of the game's picture are copied and
+ * compared here ([amd-live] sample): for checking the pictures. Off by default: it reads back 0.7 MB and goes through
+ * 61440 pixels inside a present, with the renderer's lock held. */
+static int lm_samples(void){
+    static int on=-1;
+    if(on<0){const char *v=getenv("SSBU_FG_SAMPLE");on=v&&*v=='1';}
+    return on;
+}
 static void splitOutput(unsigned job,ID3D11ShaderResourceView *view23,ID3D11Texture2D *source23){
     LmSlot* r=&slots_fg[job%3];
     if(!split_join(lm.bridge)||r->serial!=job){r->valid=0;lm.fail=1;return;}
     cost_step("upscale");
-    pipe_begin(2,job);if(!scale_pass(0,job%3,1,view23)){pipe_end(2);r->valid=0;lm.fail=1;return;}pipe_end(2);
+    pipe_begin(2,job);if(!scale_pass(0,job%3,1,view23)||!scale_out(job%3)){pipe_end(2);r->valid=0;lm.fail=1;return;}pipe_end(2);
     cost_step("output_signal");
     u64 enqueue_start=rt_now_ns();
     int submitted=fg_output_enqueue(lm.bridge,job);
@@ -296,14 +312,17 @@ static void splitOutput(unsigned job,ID3D11ShaderResourceView *view23,ID3D11Text
     traces[job%3].pub=rt_now_ns();
     if(job%31==0)fprintf(stderr,"[enqueue] id=%u us=%llu\n",job,(unsigned long long)((traces[job%3].pub-enqueue_start)/1000));
     cost_step("readback");
-    if(!lm.pending&&lm.recorded%1200==1){
-        ID3D11Texture2D *t[3]={lm.scene,source23,r->tex};
+    if(lm_samples()&&!lm.pending&&lm.recorded%1200==1){
+        u64 begun=rt_clock_ns();
+        ID3D11Texture2D *t[3]={lm.scene,source23,lm_small()?made_tex:r->tex};   /* (three of one size) */
+        unsigned step=lm_h/16;
         for(unsigned band=0;band<16;band++){
-            unsigned y=(band*135+lm.checks*37%135);
-            D3D11_BOX box={0,y,0,3840,y+1,1};
+            unsigned y=(band*step+lm.checks*37%step);
+            D3D11_BOX box={0,y,0,lm_w,y+1,1};
             for(unsigned i=0;i<3;i++)ID3D11DeviceContext_CopySubresourceRegion(ctx,(ID3D11Resource*)lm.read,0,0,3*band+i,0,(ID3D11Resource*)t[i],0,&box);
         }
         lm.pending=lm.frame;
+        diag_note("amd-live-copy",rt_clock_ns()-begun);
     }
 }
 static void splitDrain(int force){
@@ -325,7 +344,7 @@ static void lm_before(const Surface *c,int blend,int depth){
         if(!splitDepth++){splitDepthJobs++;pipe_begin(4,splitPending);}
         splitDepthDraws++;
     }
-    if(!lm.found||lm.dispatched||!blend||depth||!c||c->format!=214||c->hw!=3840||c->hh!=2160)return;
+    if(!lm.found||lm.dispatched||!blend||depth||!c||c->format!=214||c->hw!=lm_w||c->hh!=lm_h)return;
     splitDrain(1);
     if(lm.fail)return;
     lm.dispatched=1;
@@ -333,7 +352,7 @@ static void lm_before(const Surface *c,int blend,int depth){
     if(fsr31r_setup(&lm.pair,&params)!=FSR31R_FRAME_OK || !lm_init()){completed=lm.frame;return;}
     Surface *z=NULL;
     for(unsigned i=0;i<nsurfaces;i++)if(surfaces[i].guest==lm.z&&surfaces[i].depth&&surfaces[i].tex)z=&surfaces[i];
-    if(!z||!z->srv||z->hw!=3840||z->hh!=2160)return;
+    if(!z||!z->srv||z->hw!=lm_w||z->hh!=lm_h)return;
     d_cancel();
     motion_cpu[sequence%3]=rt_now_ns();motion_serial[sequence%3]=sequence;
     if(aa_live&&aa_requested&&aa_begin_shift!=aa_shift){
@@ -377,15 +396,16 @@ void ac24_scan(u64 e,u64 m,u64 s,u64 r,u64 d,u64 t,unsigned n,u64 g){
 }
 static unsigned seen24,chosen24;
 static u64 scanEpoch24,copyEpoch24,scanGuest24,copyTime24;
+#include "miss.h"
 static void lm_finish(Surface* s,int blend,int depth,unsigned count,Surface **outputs,ID3D11ShaderResourceView **held23){
     if(!s||(!fg_state.requested&&!aa_requested)||lm.fail)return;
     if(s->format==214)for(int i=0;i<3;i++)if(slots_fg[i].guest==s->guest){{pairRetire(slots_fg[i].serial,1);done_pair(&slots_fg[i],"redraw");}slots_fg[i].guest=0;}
     if(!lm.target||depth)return;
     if(s->guest==lm.target){if(blend)lm.blends++;else lm.target=0;return;}
-    if(blend||count!=3||s->format!=214||lm.blends<50||s->hw!=3840||s->hh!=2160)return;
+    if(blend||count!=3||s->format!=214||lm.blends<50||s->hw!=lm_w||s->hh!=lm_h)return;
     Surface *hud=NULL;
     for(unsigned i=0;i<nsurfaces;i++)if(surfaces[i].guest==lm.target&&!surfaces[i].depth&&surfaces[i].tex)hud=&surfaces[i];
-    lm.target=0;if(!hud||hud->hw!=3840||hud->hh!=2160||hud->format!=214)return;
+    lm.target=0;if(!hud||hud->hw!=lm_w||hud->hh!=lm_h||hud->format!=214)return;
     if(!fg_state.requested){completed=lm.frame;return;}
     u64 finish41=rt_now_ns();
     splitDrain(1);if(lm.fail)return;
@@ -443,11 +463,13 @@ static void lm_finish(Surface* s,int blend,int depth,unsigned count,Surface **ou
         now=rt_now_ns();   /* (the time left is counted from here) */
     }
 #endif
+    if(!busy&&(busy=busy_wait(s->guest))==1)now=rt_now_ns();
+    if(busy==1)miss_ended(rt_now_ns());
     u64 probe41=rt_now_ns();
     event37(trace41,152,sequence,draw41,finish41,now,alias41,job24);
     event37(trace41,158,sequence,following42,job24,0,0,0);
     event37(trace41,153,sequence,probe41,busy==1,lag_active,lag_serial,lm_epoch());
-    if(busy!=1){misses++;if(busy<0)lm.fail=1;return;}
+    if(busy!=1){misses++;miss_gave_up(probe41);if(busy<0)lm.fail=1;return;}
     /* If the previous completed image is still queued, this image is
        eligible only for the following midpoint. Recheck the actual guest,
        fence and clock at presentation regardless of this prediction. */
@@ -601,6 +623,7 @@ static void lm_finish(Surface* s,int blend,int depth,unsigned count,Surface **ou
         if(!fg_state.stable&&resets++<40)fprintf(stderr,"[fg-reset] n=%u reason=%s camera=%u gap=%u\n",lm.frame,fg_state.reason?fg_state.reason:"?",lm.last,sequence-prev_real);
         return;}
     inflight_serial=sequence;
+    miss_sent(sequence,finish41,rt_now_ns(),slack,slack>0?now+(u64)slack-2000000:0);   /* (the 2 ms: added to slack above) */
     if(rc==FSR31B_PRIMING){if(!split_join(lm.bridge))lm.fail=1;lm.primed++;return;}
     if(dbuf_ticket[sequence%3]==sequence)dbuf_issued++;
     lm.recorded++;r->valid=1;
@@ -618,6 +641,7 @@ static void lm_after(Surface **outputs,int blend,int depth,unsigned count){
     Surface *s=outputs[0];
     u64 target=lm.target;
     if(splitPending){splitDraws++;splitDrain(0);}
+    miss_poll();
     ID3D11ShaderResourceView *held23=NULL;
     lm_finish(s,blend,depth,count,outputs,&held23);
     if(held23)ID3D11ShaderResourceView_Release(held23);
@@ -628,23 +652,36 @@ static void lm_after(Surface **outputs,int blend,int depth,unsigned count){
 }
 /* The menu's two choices are kept in display.ini (layer_menu.h writes them) and taken up again here, once, inside a present
  * as when they are changed in the menu: after 300 presents, when the display's rate is known (at 900 without 120 Hz: the
- * rows then say what is missing). 1: in this present, so that what they need is made now, as with the menu open. */
+ * rows then say what is missing). 1: in this present, so that what they need is made now, as with the menu open.
+ * SSBU_FRAME_GENERATION and SSBU_NATIVE_AA (0 or 1; the hands-free test sets them) win over the file for this run; nothing is saved. */
+static int lm_once(const char *name,int *on){
+    const char *v=getenv(name);
+    if(!v||(v[0]!='0'&&v[0]!='1')||v[1])return 0;
+    *on=v[0]=='1';
+    return 1;
+}
 static int lm_restore(void){
     static int done;
     unsigned rate=fsr_display_rate();
     if(done||lm.frame<300||(lm.frame<900&&(rate<119000||rate>121000)))return 0;
     done=1;
-    int fg=0,aa=0,saved=0;char v[16];
+    int fg=0,aa=0,saved=0,fg_once=0,aa_once=0;char v[16];
 #if PS5_FRAME_GEN+0
     if(settings_ini_get(display_ini_path(),NULL,LM_KEY_FG,v,sizeof v)){saved=1;fg=!_stricmp(v,"on");}
+    fg_once=lm_once("SSBU_FRAME_GENERATION",&fg);
     if(fg!=!!fg_state.requested)fg_toggle(&fg_state);
 #endif
 #ifdef PS5_NATIVE_AA
     if(settings_ini_get(display_ini_path(),NULL,LM_KEY_AA,v,sizeof v)){saved=1;aa=!_stricmp(v,"on");}
+    aa_once=lm_once("SSBU_NATIVE_AA",&aa);
+    if(aa&&lm_small()){   /* (the saved choice stays, for the next start at 3840x2160) */
+        aa=0;
+        fprintf(stderr,"[settings] anti-aliasing is saved as on, but needs the resolution 3840x2160 and this is %ux%u: off for this run\n",lm_w,lm_h);
+    }
     aa_requested=aa;
 #endif
     (void)v;
-    fprintf(stderr,"[settings] frame generation = %s, anti-aliasing = %s (%s)\n",fg?"on":"off",aa?"on":"off",saved?"restored":"nothing saved");
+    fprintf(stderr,"[settings] frame generation = %s%s, anti-aliasing = %s%s (%s)\n",fg?"on":"off",fg_once?" (this run only)":"",aa?"on":"off",aa_once?" (this run only)":"",saved?"restored":"nothing saved");
     return fg||aa;
 }
 static void lm_present(void){
@@ -657,6 +694,7 @@ static void lm_present(void){
 #ifndef PS5_NO_LAGIDLE
     if(lm.frame%300==0&&fg_state.requested)fprintf(stderr,"[lag-idle] frame=%u releases=%u idle=%u held_off=%u\n",lm.frame,lag_idle_releases,lag_idle,lag_off);
 #endif
+    miss_report();
     lm.frame++;
     int warm_now=lm_restore()||menu_is_open();
     if((!fg_state.requested&&!aa_requested)||menu_is_open()){lm.last=0;aa_active=0;aa_prev=0;}
@@ -670,7 +708,7 @@ static void lm_present(void){
     aa_report();
     if(lm.frame%300==0&&fg_state.requested)fg57_report(lm.frame);   /* FG57 */
     if(!(lm.frame%300))fprintf(stderr,"[clock] frame=%u head=%u second=%u third=%u acquired=%u unknown=%u corrected=%u expired=%u lead=%u\n",lm.frame,pos0,pos1,pos2,poslate,posfail,realigned,expired,lm_wake_offset());
-    if(lm.frame%300==0)fprintf(stderr,"[scale] frame=%u fg=%ux%u down=%u up=%u\n",lm.frame,FG_W,FG_H,scale_down,scale_up);
+    if(lm.frame%300==0)fprintf(stderr,"[scale] frame=%u fg=%ux%u down=%u up=%u game=%ux%u out=%u\n",lm.frame,FG_W,FG_H,scale_down,scale_up,lm_w,lm_h,scale_outs);
     static int was_requested;
     if(was_requested&&!fg_state.requested&&lm.bridge){fsr31b_reset_history(lm.bridge);fg_state.stable=0;}
     was_requested=fg_state.requested;
@@ -684,9 +722,10 @@ static void lm_present(void){
     if(lm.frame%300==0)fprintf(stderr,"[amd-live] frame %u rate %u motion %u fail %u native %u primed %u generated %u samples %u reason %s\n",lm.frame,fsr_display_rate(),lm.draws,lm.fail,lm.skips,lm.primed,lm.recorded,lm.checks,fg_state.reason?fg_state.reason:"-");
     if(!lm.pending||lm.frame<lm.pending+5)return;
     D3D11_MAPPED_SUBRESOURCE m={0};
+    u64 begun=rt_clock_ns();
     if(FAILED(ID3D11DeviceContext_Map(ctx,(ID3D11Resource*)lm.read,0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m)))return;
     unsigned hud=0,changed=0,lit=0,bad=0;
-    for(unsigned band=0;band<16;band++)for(unsigned i=0;i<3840;i++){
+    for(unsigned band=0;band<16;band++)for(unsigned i=0;i<lm_w;i++){
         const unsigned char *a=(const unsigned char*)m.pData+3*band*m.RowPitch+4*i,*b=a+m.RowPitch,*c=b+m.RowPitch;
         unsigned ab=0,bc=0;
         for(unsigned j=0;j<3;j++){ab+=abs(a[j]-b[j]);bc+=abs(b[j]-c[j]);}
@@ -694,6 +733,7 @@ static void lm_present(void){
         lit+=c[0]+c[1]+c[2]>12;
     }
     ID3D11DeviceContext_Unmap(ctx,(ID3D11Resource*)lm.read,0);
+    diag_note("amd-live-sample",rt_clock_ns()-begun);
     fprintf(stderr,"[amd-live] sample %u hud %u changed %u lit %u hudDiff %u\n",lm.pending,hud,changed,lit,bad);
     lm.pending=0;lm.checks++;
 }
@@ -788,7 +828,7 @@ int lm_midpoint(u64 guest,int final,u64 queued){
         else if(age<4500000){win_early++;q->why="short_gap";}
         else if(probe>target+2750000){win_expired++;q->why="expired_probe";}
         else {win_lock++;q->why="late_lock";}
-        q->call=now;late++;goto end;
+        q->call=now;late++;miss_late((long long)(now-target)>0?now-target:0);goto end;
     }
     q->why="backbuffer";q->call=now;
     ID3D11Texture2D *back=NULL;
@@ -801,7 +841,7 @@ int lm_midpoint(u64 guest,int final,u64 queued){
     pipe_begin(3,r->serial);ID3D11DeviceContext_CopyResource(ctx,(ID3D11Resource*)back,(ID3D11Resource*)r->tex);pipe_end(3);
     ID3D11Texture2D_Release(back);
     if(motion_serial[ticket%3]==ticket){begin_us=motion_cpu[ticket%3];enqueue_us=output_cpu[ticket%3];}
-    pid=r->serial;present_start=rt_now_ns();HRESULT hr=IDXGISwapChain1_Present(swapchain,0,display_present_flags());present_end=rt_now_ns();
+    pid=r->serial;present_start=rt_now_ns();HRESULT hr=IDXGISwapChain1_Present(swapchain,0,display_present_flags());present_end=rt_now_ns();pace_presented(1,present_start,present_end);
     if(hr!=S_OK){q->why="present_error";failed++;if(FAILED(hr))lm.fail=1;goto end;}
     if(r->serial!=prev_real+1)lag_mismatch++;
     if(sameTicket[ticket%3]==ticket)delivered++;
@@ -935,6 +975,7 @@ void menu56_set_fast(int fast){__atomic_store_n(&menu56_fast,fast,__ATOMIC_RELAX
 static void lm_return(HRESULT hr){
     u64 now=rt_now_ns();
     if(hr!=S_OK){prev_real=0;fg_state.active=0;}
+    else if(lm_armed())miss_real(now);
     menu56_frame(hr,now);
     lat53(hr,now);
     if(lm_taken){

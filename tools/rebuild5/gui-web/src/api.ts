@@ -60,12 +60,10 @@ export interface Result {
   app: {
     title_id: string | null;
     title_name: string | null;
-    variant: string | null;
     eboot_sha256: string | null;
     bytes: number | null;
     files: number | null;
   } | null;
-  other_variant: boolean;
   shaders: { name: string; bytes: number }[];
   places: string[];
 }
@@ -80,8 +78,6 @@ export interface State {
     whole: boolean;
     first: string;
     last: string;
-    variant: string;
-    variants: Record<string, string>;
     package: boolean;
   };
   plan: Plan;

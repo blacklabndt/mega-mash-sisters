@@ -26,7 +26,7 @@ keys = '{0}\\keys'
 work = '{0}\\work'
 output = '{0}\\output'
 [options]
-variant = '1080'
+jobs = 4
 """
 STAGES = ['s10_inputs', 's50_runtime', 's60_app', 's65_package']
 
@@ -146,7 +146,7 @@ class Protection(Base):
     def test_no_programs_by_text(self):
         other = str(self.top / 'other.exe')
         for name, value in (('python', other), ('deps', str(self.top)), ('nothing', other), ('work', 'relative'), ('work', 'D:\\a\nb'), ('work', ''),
-                            ('variant', '8k'), ('jobs', 0), ('jobs', 'many'), ('package', 'yes')):
+                            ('jobs', 0), ('jobs', 'many'), ('package', 'yes')):
             self.post('setup', 409, values={name: value})
         self.post('choose', 409, first='nothing')
         self.server.session.chosen_in_dialog('python', other)
@@ -169,10 +169,9 @@ class Work(Base):
         field = lambda setup, name: next(f for s in setup['sections'] for f in s['fields'] if f['name'] == name)
         setup = json.loads(self.raw('GET', '/api/setup')[1])
         self.assertEqual((setup['changed'], setup['wrong'], field(setup, 'keys')['found'], field(setup, 'game_dlc')['found']), (False, [], False, None))
-        self.assertEqual((field(setup, 'variant')['kind'], sorted(field(setup, 'variant')['choices'])), ('choice', ['1080', '4k120']))
-        setup = self.post('setup', values={'keys': str(self.top), 'variant': '4k120', 'jobs': '6', 'package': True})
+        setup = self.post('setup', values={'keys': str(self.top), 'jobs': '6', 'package': True})
         self.assertEqual((field(setup, 'keys')['value'], field(setup, 'keys')['found'], setup['changed']), (str(self.top), True, True))
-        self.assertEqual((field(setup, 'jobs')['value'], self.state()['choice']['variant'], self.state()['choice']['package']), (6, '4k120', True))
+        self.assertEqual((field(setup, 'jobs')['value'], self.state()['choice']['package']), (6, True))
         self.assertTrue(self.post('setup', values={'output': str(self.work / 'x')})['wrong'])          # the tool's own rule
         self.assertIn('neither inside the other', self.state()['plan']['problem'])
         self.assertEqual((self.top / 'tool/rebuild5.toml').read_bytes(), before)
@@ -200,14 +199,12 @@ class Work(Base):
         state = self.until(lambda s: s['build']['outcome'])
         self.assertEqual((self.stages(state), state['build']['outcome']['kind']), (['done'] * 4, 'done'))
         result = state['result']
-        self.assertEqual((result['app']['title_id'], result['other_variant'], result['places']), ('PPSA00000', False, ['app', 'install', 'output']))
+        self.assertEqual((result['app']['title_id'], result['places']), ('PPSA00000', ['app', 'install', 'output']))
         self.assertTrue(any(stage == 's10_inputs' and 'worker' in text for _, text, stage in state['log']['lines']))
         self.assertEqual(self.state(state['log']['next'])['log']['lines'], [])
         self.start(0.3)
         state = self.until(lambda s: s['build']['outcome'])
         self.assertEqual(self.stages(state), ['skipped'] * 4)
-        self.post('setup', values={'variant': '4k120'})
-        self.assertTrue(self.state()['result']['other_variant'])
         opened = []
         with unittest.mock.patch('server.os.startfile', opened.append):
             self.post('open-output', what='install')

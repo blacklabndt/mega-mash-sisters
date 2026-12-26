@@ -1,7 +1,7 @@
 /* The settings menu (gpu_menu.h): display.ini, controllers.ini and the online_*.txt files,
  * changed from inside the game. Every change is saved at once (hle_settings.c keeps the files'
  * comments); the ones the game can take while running take effect at once, the others at its
- * next start, which the menu can do (Game > Restart).
+ * next start, which the menu can do (Game > Restart; not on the PS5: can_restart).
  *
  * It runs on the vsync thread, inside the renderer's present: menu_frame reads the pads (their
  * console buttons, as the game would get them) and the keys the window queued, menu_draw
@@ -30,6 +30,9 @@
 #include "display.h"
 #include "gpu_menu.h"
 #include "gpu_news.h"
+#ifdef SSBU_PS5
+#include "ps5/resolution.h"
+#endif
 #include "audio.h"
 #ifdef SSBU_AMD_FG
 #include "fg-control.h"
@@ -248,6 +251,9 @@ static const int SHOWN_PAGES[] = {P_DISPLAY, P_PADS, P_GAME};
  * what the row says ("Off", "On - waiting for a match"). */
 __attribute__((weak)) int ps5_menu_frame_generation(int change, char *value, size_t size) { (void)change; (void)value; (void)size; return 0; }
 __attribute__((weak)) int ps5_menu_native_aa(int change, char *value, size_t size) { (void)change; (void)value; (void)size; return 0; }
+/* The same for the resolution (ps5/resolution.h); dir: 1 the next, -1 the one before, 0 none. Without it (the 1080p output) the row is
+ * the older one, render_scale. */
+__attribute__((weak)) int ps5_menu_resolution(int dir, char *value, size_t size) { (void)dir; (void)value; (void)size; return 0; }
 
 /* The controls as they are printed on a DualSense (controllers.ini has SDL's names) */
 static void control56(const char *map, char *out, size_t size) {
@@ -331,8 +337,32 @@ static Row *add(int id, int kind, int when, const char *label, const char *help)
     return r;
 }
 
+/* Can the menu start the game again? On the PS5 it is not shown to work, so there is no such row or button there: the
+ * player closes the game and starts it (every change is in its file by then). SSBU_RESTART_RELAUNCH=1: they are there. */
+static int can_restart(void)
+{
+#ifdef SSBU_PS5
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *set = getenv("SSBU_RESTART_RELAUNCH");
+        on = set && atoi(set) > 0;
+        if (on)
+            fprintf(stderr, "[menu] SSBU_RESTART_RELAUNCH=1: the menu has its restart rows (a test)\n");
+    }
+    return on;
+#else
+    return 1;
+#endif
+}
+static void add_restart(const char *label, const char *help)
+{
+    if (can_restart())
+        add(R_RESTART, K_ACTION, W_NONE, label, help);
+}
+
 /* ---- state ---------------------------------------------------------------------------- */
-static int page, sel[P_CTRLS + 1], top[P_CTRLS + 1];
+static int page,sel[P_CTRLS + 1], top[P_CTRLS + 1];
 static int pad_slot = -1;           /* the pad the Controllers page sets up */
 static int confirm;                 /* a row asking yes or no */
 static int foot, foot_page;         /* the cursor on Restart game (1) or Quit game (2), under foot_page's rows */
@@ -533,7 +563,9 @@ static void changed(int when)
     if (when == W_RESTART && !restart_pending)
     {
         restart_pending = 1;
-#ifdef __ORBIS__
+#ifdef SSBU_PS5
+        menu_toast("Saved. Takes effect after closing and starting the game again");
+#elif defined __ORBIS__
         menu_toast("Saved: takes effect when the game starts again (Restart game, below)");
 #else
         menu_toast("Saved: takes effect when the game starts again (Game > Restart)");
@@ -799,7 +831,7 @@ static void mods_rows(int fresh)
     if (on)
         add(R_MODS_OFF, K_ACTION, W_RESTART, "Turn every mod off", "Every mod off, for the game as it is (online: the vanilla game's players).");
     if (restart_pending)
-        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+        add_restart("Restart now", "Starts the game again, with the changes. A match in progress is lost.");
     for (int i = 0; i < nmenu_mods; i++)
     {
         const ModSwitch *m = &menu_mods[i];
@@ -1014,7 +1046,7 @@ static void build_lobby(int fresh)
     if (st != LB_OFFLINE && st != LB_NEEDS_V3)
         add_protocol_row(); /* (always here, so a player who set version 3 can set 2 again from this page) */
     if (restart_pending)
-        add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+        add_restart("Restart now", "Starts the game again, with the changes. A match in progress is lost.");
 }
 
 /* A search the menu started, followed while the menu is closed too: a message when it is matched,
@@ -1115,16 +1147,31 @@ static void build(void)
     {
     case P_DISPLAY:
 #ifdef __ORBIS__  /* (the PS4: no window, one screen - its resolution, FSR 1, the frame rate) */
-        r = add(R_SCALE, K_CHOICE, W_RESTART, "Resolution",
-                "The size the game draws at: lower is less work for the PS4's graphics chip in busy scenes, and the upscaling below stretches it to the screen. Takes effect when the game starts again (Restart, below).");
-        snprintf(r->value, sizeof r->value, "%s", PS4_SCALE_NAMES[nearest(PS4_SCALES, 5, ds.render_scale > 0 ? ds.render_scale : 1)]);
-        note_env(r, "SSBU_RENDER_SCALE");
+        ;   /* (a declaration may not follow a label) */
+        const char *upscale_note = "", *sharp_note = "";   /* (why a row has no effect now) */
+#ifdef SSBU_PS5
+        char size_now[128] = "";
+        if (ps5_menu_resolution(0, size_now, sizeof size_now)) {
+            r = add(R_SCALE, K_CHOICE, W_RESTART, "Resolution",
+                    "The size the game draws at. Below 3840 x 2160 there is less work for the graphics chip in busy scenes, the upscaling below brings the picture to the output's size, and Native AA is not available. Saved at once.");
+            snprintf(r->value, sizeof r->value, "%s", size_now);
+            note_env(r, "SSBU_RESOLUTION");
+            if (display_resolution() == PS5_RESOLUTION_4K) upscale_note = sharp_note = " - not used at 3840 x 2160";
+            else if (ds.upscaler != UPSCALE_FSR) sharp_note = " - not used with bilinear";
+        } else
+#endif
+        {
+            r = add(R_SCALE, K_CHOICE, W_RESTART, "Resolution",
+                    "The size the game draws at: lower is less work for the PS4's graphics chip in busy scenes, and the upscaling below stretches it to the screen. Takes effect when the game starts again (Restart, below).");
+            snprintf(r->value, sizeof r->value, "%s", PS4_SCALE_NAMES[nearest(PS4_SCALES, 5, ds.render_scale > 0 ? ds.render_scale : 1)]);
+            note_env(r, "SSBU_RENDER_SCALE");
+        }
         r = add(R_UPSCALER, K_CHOICE, W_NOW, "Upscaling",
-                "How a resolution below 100% reaches the screen. FSR 1 (AMD FidelityFX Super Resolution): edges kept clean, then sharpened. Bilinear: a plain stretch, softer.");
-        snprintf(r->value, sizeof r->value, "%s", ds.upscaler == UPSCALE_FSR ? "FSR 1" : "bilinear");
+                "How a resolution below the output's reaches the screen. FSR 1 (AMD FidelityFX Super Resolution): edges kept clean, then sharpened. Bilinear: a plain stretch, softer.");
+        snprintf(r->value, sizeof r->value, "%s%s", ds.upscaler == UPSCALE_FSR ? "FSR 1" : "bilinear", upscale_note);
         note_env(r, "SSBU_UPSCALER");
         r = add(R_SHARPNESS, K_CHOICE, W_NOW, "FSR sharpness", "How strongly FSR 1 sharpens the stretched picture.");
-        snprintf(r->value, sizeof r->value, "%s", SHARPNESS_NAMES[nearest(SHARPNESS, 4, ds.fsr_sharpness)]);
+        snprintf(r->value, sizeof r->value, "%s%s", SHARPNESS_NAMES[nearest(SHARPNESS, 4, ds.fsr_sharpness)], sharp_note);
         note_env(r, "SSBU_FSR_SHARPNESS");
 #ifdef SSBU_AMD_FG
         r = add(R_AMD_FG, K_CHOICE, W_NOW, "AMD FSR 3.1 Frame Generation",
@@ -1147,7 +1194,7 @@ static void build(void)
         note_env(r, "SSBU_OVERLAY");
         add(R_PROFILE, K_ACTION, W_NONE, "Save a profile (10 s)",
             "Closes this menu and records for 10 seconds where the time goes (reports/profile_<number>.txt in the game's data folder), for fixing slowdowns: keep playing meanwhile.");
-        add(R_RESTART, K_ACTION, W_NONE, restart_pending ? "Restart now" : "Restart the game", "Starts the game again, at the resolution chosen. A match in progress is lost.");
+        add_restart(restart_pending ? "Restart now" : "Restart the game", "Starts the game again, at the resolution chosen. A match in progress is lost.");
         break;
 #endif
 #ifdef __APPLE__
@@ -1627,7 +1674,7 @@ static void build(void)
         }
         add_protocol_row(); /* (read with any lobby: no launcher's note) */
         if (restart_pending)
-            add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+            add_restart("Restart now", "Starts the game again, with the changes. A match in progress is lost.");
         break;
     }
     case P_MODS:
@@ -1646,7 +1693,7 @@ static void build(void)
             "from the time before. Rollback's desync reports are in the reports folder.");
 #endif
         if (restart_pending)
-            add(R_RESTART, K_ACTION, W_NONE, "Restart now", "Starts the game again, with the changes. A match in progress is lost.");
+            add_restart("Restart now", "Starts the game again, with the changes. A match in progress is lost.");
         break;
     case P_LOBBY:
         build_lobby(!same);
@@ -1676,7 +1723,7 @@ static void build(void)
         snprintf(r->value, sizeof r->value, "%d%%", audio_master_volume());
         note_env(r, "SSBU_VOLUME");
     }
-        add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
+        add_restart("Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
 #ifdef __ORBIS__
         static const char *const KEYS[][2] = {{"L3 + R3", "this menu (or hold Options and the touch pad for a second)"}};
@@ -2050,6 +2097,10 @@ static void change(const Row *row, int dir)
     case R_SCALE:
     {
 #ifdef __ORBIS__
+#ifdef SSBU_PS5
+        char size_now[128] = "";
+        if (ps5_menu_resolution(dir ? dir : 1, size_now, sizeof size_now)) break;   /* (saved by it; taken at the next start) */
+#endif
         int k = cycle(nearest(PS4_SCALES, 5, ds.render_scale > 0 ? ds.render_scale : 1), 5, dir);
         set_display("render_scale", PS4_SCALE_VALUES[k]);
         display_set_render_scale(PS4_SCALES[k]);   /* (the renderer takes it at its next present: gpu_d3d11.c scale_wanted) */
@@ -2817,13 +2868,13 @@ static void move_cursor(int dir)
         if (first >= 0)
             sel[page] = dir > 0 ? first : last;
         else
-            foot = 1; /* (nothing else on the page) */
+            foot = can_restart() ? 1 : 2; /* (nothing else on the page) */
         foot_page = page;
         return;
     }
     if (first < 0 || (dir > 0 && sel[page] >= last) || (dir < 0 && sel[page] <= first))
     {
-        foot = 1;
+        foot = can_restart() ? 1 : 2;
         foot_page = page;
         return;
     }
@@ -2960,7 +3011,8 @@ static void event(int ev, unsigned ch)
     { /* Restart game, Quit game */
         if (ev == EV_LEFT || ev == EV_RIGHT)
         {
-            foot = 3 - foot;
+            if (can_restart())
+                foot = 3 - foot;
             return;
         }
         if (ev == EV_A || ev == EV_ENTER || (ev == EV_CHAR && ch == ' '))
@@ -3098,6 +3150,70 @@ static void mouse_press(int v)
     }
 }
 
+#ifdef SSBU_PS5
+/* SSBU_MENU_RESOLUTION_TEST=<seconds after the first picture> (a test): the menu opened, its cursor moved to the Resolution
+ * row, the row changed one step, the menu closed - by the events a pad's presses make, one each half second. */
+static void resolution_test(void)
+{
+    static double next = -1;
+    static int stage, tries;
+    static const char *set;
+    double now = rt_now_ns() / 1e9;
+    char value[128] = "";
+    if (next < 0)
+    {
+        set = getenv("SSBU_MENU_RESOLUTION_TEST");
+        next = now + (set && *set ? atof(set) : 0);
+        stage = set && *set ? 0 : 9;
+        if (!stage)
+            fprintf(stderr, "[menu-test] resolution: starts in %.0f s\n", next - now);
+    }
+    if (stage == 9 || now < next || news_open_ || osk_state)
+        return;
+    next = now + 0.5;
+    if (stage == 0)
+    {
+        open_menu();
+        build();
+        stage = 1;
+        return;
+    }
+    if (!open_)
+    {
+        fprintf(stderr, "[menu-test] resolution: FAILED, the menu was closed at stage %d\n", stage);
+        stage = 9;
+        return;
+    }
+    build();
+    int on_row = page == P_DISPLAY && !at_foot() && sel[page] < nrows && rows[sel[page]].id == R_SCALE;
+    if (stage == 1 && !on_row)
+    {
+        if (++tries > 60)
+        {
+            fprintf(stderr, "[menu-test] resolution: FAILED, the row was not reached\n");
+            close_menu();
+            stage = 9;
+        }
+        else
+            event(page == P_DISPLAY ? EV_DOWN : EV_NEXT, 0);
+        return;
+    }
+    if (stage == 1)
+    {
+        ps5_menu_resolution(0, value, sizeof value);
+        fprintf(stderr, "[menu-test] resolution: on the row after %d presses, it says \"%s\"\n", tries, value);
+        event(EV_RIGHT, 0);
+        stage = 2;
+        return;
+    }
+    ps5_menu_resolution(0, value, sizeof value);
+    fprintf(stderr, "[menu-test] resolution: changed, the row says \"%s\"\n", value);
+    close_menu();
+    fprintf(stderr, "[menu-test] resolution: done, the game can be closed\n");
+    stage = 9;
+}
+#endif
+
 /* SSBU_MENU_AT / SSBU_MENU_KEYS (tests) */
 static void news_press(int ev);
 static int script_events(void)
@@ -3188,6 +3304,9 @@ static int script_events(void)
         else
             event(steps[i].ev, 0);
     }
+#ifdef SSBU_PS5
+    resolution_test();
+#endif
     return shot;
 }
 
@@ -4581,7 +4700,11 @@ void menu_draw(float w, float h)
         snprintf(banner, sizeof banner, ui_text("Can't join: %.*s (Online > Now)"), (int)strcspn(nl, "\n"), nl);
     }
     else if (restart_pending)
+#ifdef SSBU_PS5
+        snprintf(banner, sizeof banner, "Saved. Some changes take effect after closing and starting the game again.");
+#else
         snprintf(banner, sizeof banner, ui_text("Some changes take effect when the game starts again: Game > Restart the game."));
+#endif
     char t[480];
     int have_toast = toast_now(t, sizeof t);
     if (have_toast)
@@ -4626,7 +4749,8 @@ void menu_draw(float w, float h)
     float help_y = py + ph - 150 * s;
     /* under the rows: Restart game and Quit game, on every page (the cursor goes there past the last row) */
     float fb_w = 220 * s, fb_h = 46 * s, fb_y = py + ph - 62 * s, quit_x = px + pw - 32 * s - fb_w, restart_x = quit_x - 16 * s - fb_w;
-    foot_button(restart_x, fb_y, fb_w, fb_h, s, HIT_RESTART, at_foot() && foot == 1, "Restart game");
+    if (can_restart())
+        foot_button(restart_x,fb_y, fb_w, fb_h, s, HIT_RESTART, at_foot() && foot == 1, "Restart game");
     foot_button(quit_x, fb_y, fb_w, fb_h, s, HIT_QUIT, at_foot() && foot == 2, "Quit game");
     float avail = help_y - 16 * s - ry;
     /* (how many rows fit from row a: a section's name is slimmer than a row) */
@@ -4746,7 +4870,11 @@ void menu_draw(float w, float h)
         char wrapped[1800], full[1700];
         if (!at_foot() && sel[page] < nrows && rows[sel[page]].when == W_RESTART && !rows[sel[page]].note[0])
         { /* (the amber square at the row's right edge, in words) */
+#ifdef SSBU_PS5
+            snprintf(full, sizeof full, "%s %s", help, "Takes effect after closing and starting the game again.");
+#else
             snprintf(full, sizeof full, "%s %s", help, ui_text("Takes effect when the game starts again."));
+#endif
             help = full;
         }
         wrap(help, (int)((pw - 80 * s) / (13 * s)), wrapped, sizeof wrapped);

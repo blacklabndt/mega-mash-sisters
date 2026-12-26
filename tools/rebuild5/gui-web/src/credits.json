@@ -106,13 +106,6 @@
       "where": "bundle"
     },
     {
-      "name": "PowerShell",
-      "version": "7",
-      "licence": "MIT; the parts inside as its ThirdPartyNotices.txt says",
-      "use": "Runs the .ps1 build scripts",
-      "where": "bundle"
-    },
-    {
       "name": "LLVM and Clang",
       "version": "18.1.8",
       "licence": "Apache-2.0 WITH LLVM-exception",

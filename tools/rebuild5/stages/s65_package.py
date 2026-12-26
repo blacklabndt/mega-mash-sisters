@@ -10,7 +10,7 @@ import parts
 from common import Problem
 
 NAME = 'Make an installable package (optional)'
-OPTIONS = ('package', 'package_full', 'title_id', 'title_name', 'variant')
+OPTIONS = ('package', 'package_full', 'title_id', 'title_name')
 
 
 def app_record(cfg):

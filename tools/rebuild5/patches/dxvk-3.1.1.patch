@@ -1,0 +1,851 @@
+diff --git a/meson.build b/meson.build
+index 4964301..8bb7405 100644
+--- a/meson.build
++++ b/meson.build
+@@ -149,9 +149,16 @@ else
+     './include/native/directx'
+   ]
+ 
+-  lib_sdl3 = dependency('sdl3', required: get_option('native_sdl3'))
+-  lib_sdl2 = dependency('sdl2', required: get_option('native_sdl2'))
+-  lib_glfw = dependency('glfw3', required: get_option('native_glfw'))
++  dxvk_ps4 = get_option('native_ps4')
++  if dxvk_ps4 and host_machine.system() == 'freebsd'
++    add_project_arguments('-fexceptions', '-fcxx-exceptions', '-frtti', language: 'cpp')
++  endif
++  lib_sdl3 = dependency('sdl3', required: dxvk_ps4 ? false : get_option('native_sdl3'))
++  lib_sdl2 = dependency('sdl2', required: dxvk_ps4 ? false : get_option('native_sdl2'))
++  lib_glfw = dependency('glfw3', required: dxvk_ps4 ? false : get_option('native_glfw'))
++  if dxvk_ps4
++    compiler_args += ['-DDXVK_WSI_PS4', '-DDXVK_PS4']
++  endif
+   if lib_sdl3.found()
+     compiler_args += ['-DDXVK_WSI_SDL3']
+   endif
+@@ -161,18 +168,25 @@ else
+   if lib_glfw.found()
+     compiler_args += ['-DDXVK_WSI_GLFW']
+   endif
+-  if (not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
++  if (not dxvk_ps4 and not lib_sdl3.found() and not lib_sdl2.found() and not lib_glfw.found())
+     error('SDL3, SDL2, or GLFW are required to build dxvk-native')
+   endif
+   
+   dxvk_name_prefix = 'dxvk_'
+   dxvk_pkg_prefix = 'dxvk-'
+ 
+-  link_args += [
+-    '-static-libgcc',
+-    '-static-libstdc++',
+-  ]
++  if not dxvk_ps4
++    link_args += [
++      '-static-libgcc',
++      '-static-libstdc++',
++    ]
++  endif
++endif
++if platform == 'windows'
++  dxvk_ps4 = false
+ endif
++# PS4: the API libraries are static archives linked into the eboot
++dxvk_lib_type = dxvk_ps4 ? 'static_library' : 'shared_library'
+ 
+ dxbc_spirv = subproject('dxbc-spirv')
+ dxbc_spirv_dep = dxbc_spirv.get_variable('dxbc_spv_dep')
+diff --git a/meson_options.txt b/meson_options.txt
+index 98851af..46faaee 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -4,6 +4,7 @@ option('enable_d3d9',  type : 'boolean', value : true, description: 'Build D3D9'
+ option('enable_d3d10', type : 'boolean', value : true, description: 'Build D3D10')
+ option('enable_d3d11', type : 'boolean', value : true, description: 'Build D3D11')
+ option('build_id',     type : 'boolean', value : false)
++option('native_ps4',   type : 'boolean', value : false, description: 'PS4 (SSBU port): static libraries, VideoOut WSI, the app\'s Vulkan entry point')
+ option('native_glfw',  type : 'feature', value : 'auto', description: 'Enable GLFW WSI for DXVK Native')
+ option('native_sdl2',  type : 'feature', value : 'auto', description: 'Enable SDL2 WSI for DXVK Native')
+ option('native_sdl3',  type : 'feature', value : 'auto', description: 'Enable SDL3 WSI for DXVK Native')
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 9e3a126..5433fc6 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -9,7 +9,9 @@
+ #include "d3d11_interop.h"
+ 
+ namespace dxvk {
++#ifndef DXVK_PS4  // (PS4: one static link, the logger is dxgi_main.cpp's)
+   Logger Logger::s_instance("d3d11.log");
++#endif
+ }
+   
+ extern "C" {
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index e50d360..8e2f961 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -343,6 +343,14 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++#ifdef DXVK_PS4
++    // PS4 (SSBU port): made without the lock - the game creates shaders on several threads of its
++    // own, and with the lock held through each one's translation and pipeline library compile
++    // (seconds, on this CPU) they took turns, the others waiting. Two threads making the same
++    // shader at once is rare: the first one's goes in, the other's is dropped.
++    lock.unlock();
++#endif
++
+     D3D11CommonShader module;
+ 
+     try {
+@@ -353,6 +361,12 @@ namespace dxvk {
+       return E_INVALIDARG;
+     }
+ 
++#ifdef DXVK_PS4
++    lock.lock();
++    auto made = m_modules.insert({ ShaderKey, module });
++    *pShader = made.first->second;
++    return S_OK;
++#endif
+     m_modules.insert({ ShaderKey, module });
+     *pShader = std::move(module);
+     return S_OK;
+diff --git a/src/d3d11/meson.build b/src/d3d11/meson.build
+index af2b7b2..d9feed7 100644
+--- a/src/d3d11/meson.build
++++ b/src/d3d11/meson.build
+@@ -79,23 +79,32 @@ else
+   d3d11_dxgi_deps = [ dxgi_dep ]
+ endif
+ 
+-d3d11_dll = shared_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src + d3d10_src,
+-    glsl_generator.process(d3d11_shaders), d3d11_res,
+-  dependencies        : d3d11_dxgi_deps + [ dxvk_dep, dxbc_spirv_dep ],
+-  include_directories : dxvk_include_path,
+-  install             : true,
+-  vs_module_defs      : 'd3d11'+def_spec_ext,
+-  link_args           : d3d11_ld_args,
+-  link_depends        : [ d3d11_link_depends ],
+-  kwargs              : dxvk_so_version,
+-)
++if dxvk_ps4
++  # PS4 (SSBU port): a static archive linked into the eboot
++  d3d11_dll = static_library(dxvk_name_prefix+'d3d11', d3d11_src + d3d10_src,
++    glsl_generator.process(d3d11_shaders),
++    dependencies        : d3d11_dxgi_deps + [ dxvk_dep, dxbc_spirv_dep ],
++    include_directories : dxvk_include_path,
++  )
++else
++  d3d11_dll = shared_library(dxvk_name_prefix+'d3d11', dxgi_common_src + d3d11_src + d3d10_src,
++      glsl_generator.process(d3d11_shaders), d3d11_res,
++    dependencies        : d3d11_dxgi_deps + [ dxvk_dep, dxbc_spirv_dep ],
++    include_directories : dxvk_include_path,
++    install             : true,
++    vs_module_defs      : 'd3d11'+def_spec_ext,
++    link_args           : d3d11_ld_args,
++    link_depends        : [ d3d11_link_depends ],
++    kwargs              : dxvk_so_version,
++  )
++endif
+ 
+ d3d11_dep = declare_dependency(
+   link_with           : [ d3d11_dll ],
+   include_directories : [ dxvk_include_path ],
+ )
+ 
+-if platform != 'windows'
++if platform != 'windows' and not dxvk_ps4
+   pkg.generate(d3d11_dll,
+     filebase: dxvk_pkg_prefix + 'd3d11',
+     subdirs:  'dxvk',
+diff --git a/src/dxgi/dxgi_main.cpp b/src/dxgi/dxgi_main.cpp
+index 158a3c0..ce9333d 100644
+--- a/src/dxgi/dxgi_main.cpp
++++ b/src/dxgi/dxgi_main.cpp
+@@ -3,7 +3,11 @@
+ 
+ namespace dxvk {
+   
++#ifdef DXVK_PS4
++  Logger Logger::s_instance("dxvk.log");
++#else
+   Logger Logger::s_instance("dxgi.log");
++#endif
+   
+   HRESULT createDxgiFactory(UINT Flags, REFIID riid, void **ppFactory) {
+     try {
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+index a9ed5e7..420fa6a 100644
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -24,22 +24,30 @@ else
+   dxgi_link_depends += files('dxgi.sym')
+ endif
+ 
+-dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
+-  dependencies        : [ dxvk_dep, dxgi_extra_dep ],
+-  include_directories : dxvk_include_path,
+-  install             : true,
+-  vs_module_defs      : 'dxgi'+def_spec_ext,
+-  link_args           : dxgi_ld_args,
+-  link_depends        : [ dxgi_link_depends ],
+-  kwargs              : dxvk_so_version,
+-)
++if dxvk_ps4
++  # PS4 (SSBU port): a static archive linked into the eboot
++  dxgi_dll = static_library(dxvk_name_prefix+'dxgi', dxgi_src,
++    dependencies        : [ dxvk_dep, dxgi_extra_dep ],
++    include_directories : dxvk_include_path,
++  )
++else
++  dxgi_dll = shared_library(dxvk_name_prefix+'dxgi', dxgi_src, dxgi_res,
++    dependencies        : [ dxvk_dep, dxgi_extra_dep ],
++    include_directories : dxvk_include_path,
++    install             : true,
++    vs_module_defs      : 'dxgi'+def_spec_ext,
++    link_args           : dxgi_ld_args,
++    link_depends        : [ dxgi_link_depends ],
++    kwargs              : dxvk_so_version,
++  )
++endif
+ 
+ dxgi_dep = declare_dependency(
+   link_with           : [ dxgi_dll ],
+   include_directories : [ dxvk_include_path ],
+ )
+ 
+-if platform != 'windows'
++if platform != 'windows' and not dxvk_ps4
+   pkg.generate(dxgi_dll,
+     filebase: dxvk_pkg_prefix + 'dxgi',
+     subdirs:  'dxvk',
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 2c5334d..262cfc9 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -3,6 +3,8 @@
+ #include "../util/util_time.h"
+ 
+ #include "dxvk_device.h"
++#include <cstdio>
++
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
+ 
+@@ -1100,6 +1102,19 @@ namespace dxvk {
+         // Keep pipeline object locked, at worst we're going to stall
+         // a state cache worker and the current thread needs priority.
+         bool canCreateBasePipeline = this->canCreateBasePipeline(state);
++#ifdef DXVK_PS4
++        // PS4 (SSBU port): a state the libraries cannot be fast-linked for needs the whole pipeline
++        // compiled, which takes up to seconds on this CPU - done here, on the CS thread, every frame
++        // waited for it (the 5 s freezes of v00.22/v00.23, presents stuck behind it). It is compiled
++        // on a worker instead (compilePipeline below), and draws with it are skipped until then.
++        if (!canCreateBasePipeline && m_device->config().enableGraphicsPipelineLibrary == Tristate::True) {
++          instance = m_pipelines.add(state, VK_NULL_HANDLE, VK_NULL_HANDLE, computeAttachmentMask(state));
++          m_stats->numGraphicsPipelines += 1;
++          lock.unlock();
++          m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
++          return instance->getHandle();
++        }
++#endif
+         instance = this->createInstance(state, canCreateBasePipeline);
+ 
+         // Unlock here since we may dispatch the pipeline to a worker,
+@@ -1118,8 +1133,30 @@ namespace dxvk {
+ 
+   void DxvkGraphicsPipeline::compilePipeline(
+     const DxvkGraphicsPipelineStateInfo& state) {
+-    if (m_device->config().enableGraphicsPipelineLibrary == Tristate::True)
++    if (m_device->config().enableGraphicsPipelineLibrary == Tristate::True) {
++#ifdef DXVK_PS4
++      // (the pipelines getPipelineHandle left to the workers: no fast link for their state)
++      DxvkGraphicsPipelineInstance* pending = this->findInstance(state);
++
++      if (pending && !pending->baseHandle.load() && !pending->fastHandle.load()
++       && !pending->isCompiling.exchange(VK_TRUE)) {
++        auto t0 = dxvk::high_resolution_clock::now();
++        VkPipeline pipeline = this->getOptimizedPipeline(state);
++        pending->fastHandle.store(pipeline);
++        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dxvk::high_resolution_clock::now() - t0).count();
++        static std::atomic<uint32_t> told = { 0u };
++        if (told++ < 40u) {
++          std::fprintf(stderr, "dxvk: a pipeline without a fast link (vs %s) compiled on a worker in %lld ms\n",
++            m_shaders.vs != nullptr ? m_shaders.vs->debugName().c_str() : "?", (long long)ms);
++          if (told.load() <= 3u)
++            this->logPipelineState(LogLevel::Info, state);
++        }
++        if (!pipeline)
++          this->logPipelineState(LogLevel::Error, state);
++      }
++#endif
+       return;
++    }
+ 
+     // Try to find an existing instance that contains a base pipeline
+     DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index c1507b4..371a2eb 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -307,6 +307,16 @@ namespace dxvk {
+     key.addShader(shader);
+ 
+     auto library = createShaderPipelineLibrary(key);
++#ifdef DXVK_PS4
++    // PS4 (SSBU port): compiled right here, on the thread that creates the shader - the game's
++    // own shader compiler threads, whose draws wait for the shader. Left to the workers, the
++    // first draw often came before them and compiled it on the rendering thread (the CPU is
++    // slow: a stall of a frame or more for each new shader).
++    if (library) {
++      library->compilePipeline();
++      return;
++    }
++#endif
+     m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
+   }
+ 
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 0bec839..b249e7d 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -7,6 +7,11 @@
+ 
+ namespace dxvk {
+ 
++  // The cache's own version: the DXVK whose file format it has (the SSBU port's shader pack on the
++  // console, a gigabyte, was made by v3.1.1-5-gd0e7592), not this build's git version - so that a
++  // change elsewhere in DXVK keeps the cache. Raise it when the cache's format changes.
++  static const char* const ShaderCacheVersion = "v3.1.1-5-gd0e7592";
++
+   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
+ 
+   DxvkShaderCache::DxvkShaderCache()
+@@ -186,7 +191,7 @@ namespace dxvk {
+ 
+     LutHeader header = { };
+     header.magic = { 'D', 'X', 'V', 'K' };
+-    header.versionString = DXVK_VERSION;
++    header.versionString = ShaderCacheVersion;
+ 
+     if (!writeHeader(m_lutFile, header)) {
+       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
+@@ -209,9 +214,9 @@ namespace dxvk {
+       return false;
+     }
+ 
+-    if (header.versionString != DXVK_VERSION) {
++    if (header.versionString != ShaderCacheVersion) {
+       Logger::warn(str::format("Cache was created with DXVK version ", header.versionString,
+-        ", but current version is ", DXVK_VERSION, ". Discarding old cache."));
++        ", but current version is ", ShaderCacheVersion, ". Discarding old cache."));
+       return false;
+     }
+ 
+diff --git a/src/util/thread.h b/src/util/thread.h
+index ae6f01d..60fc5b8 100644
+--- a/src/util/thread.h
++++ b/src/util/thread.h
+@@ -361,6 +361,12 @@ namespace dxvk {
+     using std::thread::thread;
+ 
+     void set_priority(ThreadPriority priority) {
++#ifdef DXVK_PS4
++      // left at libkernel's default (700): its scheduler always runs a higher priority first, and
++      // a lowered worker holding a spinlock others spin on never ran again (v00.09's freeze)
++      (void)priority;
++      return;
++#endif
+       ::sched_param param = {};
+       int32_t policy;
+       switch (priority) {
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index 556327c..76b7779 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -16,6 +16,9 @@
+ 
+ #include "./com/com_include.h"
+ 
++#if defined(__FreeBSD__)
++#include <pthread_np.h>
++#endif
+ namespace dxvk::env {
+ 
+   std::string getEnvVar(const char* name) {
+@@ -86,7 +89,10 @@ namespace dxvk::env {
+ 
+ 
+   std::string getExePath() {
+-#if defined(_WIN32)
++#if defined(__PROSPERO__)
++    // PS5 title packages always expose the executable at this mount.
++    return "/app0/eboot.bin";
++#elif defined(_WIN32)
+     std::vector<WCHAR> exePath;
+     exePath.resize(MAX_PATH + 1);
+ 
+@@ -136,7 +142,11 @@ namespace dxvk::env {
+ #else
+     std::array<char, 16> posixName = {};
+     dxvk::str::strlcpy(posixName.data(), name.c_str(), 16);
++#if defined(__FreeBSD__)
++    ::pthread_set_name_np(pthread_self(), posixName.data());
++#else
+     ::pthread_setname_np(pthread_self(), posixName.data());
++#endif
+ #endif
+   }
+ 
+diff --git a/src/util/util_file.cpp b/src/util/util_file.cpp
+index 30bba97..0a957c5 100644
+--- a/src/util/util_file.cpp
++++ b/src/util/util_file.cpp
+@@ -1,4 +1,6 @@
++#include <cstring>
+ #include <fstream>
++#include <vector>
+ 
+ #include "./com/com_include.h"
+ 
+@@ -177,16 +179,45 @@ namespace dxvk::util {
+       if (!status())
+         return false;
+ 
++      // Small reads come from a window of the file kept here: the shader cache reads its look-up
++      // table and each shader's metadata a field at a time, and every seek dropped the stream's
++      // buffer - a system call for every few bytes (the PS4: most of a cached shader's load).
++      if (offset >= m_windowOffset && offset + size <= m_windowOffset + m_window.size()) {
++        std::memcpy(data, m_window.data() + (offset - m_windowOffset), size);
++        return true;
++      }
++
+       if (!m_file.seekg(offset, std::ios_base::beg))
+         return false;
+ 
+-      return bool(m_file.read(reinterpret_cast<char*>(data), size));
++      if (size >= WindowSize)
++        return bool(m_file.read(reinterpret_cast<char*>(data), size));
++
++      m_window.resize(WindowSize);
++      m_file.read(reinterpret_cast<char*>(m_window.data()), WindowSize);
++      size_t got = size_t(m_file.gcount());
++      m_window.resize(got);
++      m_windowOffset = offset;
++
++      if (got < size) {
++        // past the end, as a read of the stream itself would be: failed from now on
++        m_window.clear();
++        return false;
++      }
++
++      if (got < WindowSize)
++        m_file.clear();   // (the end of the file inside the window: not this read's failure)
++
++      std::memcpy(data, m_window.data(), size);
++      return true;
+     }
+ 
+     bool write(size_t offset, size_t size, const void* data) {
+       if (!status())
+         return false;
+ 
++      m_window.clear();
++
+       if (!m_file.seekp(offset, std::ios_base::beg))
+         return false;
+ 
+@@ -197,6 +228,8 @@ namespace dxvk::util {
+       if (!status())
+         return false;
+ 
++      m_window.clear();
++
+       if (!m_file.seekp(0, std::ios_base::end))
+         return false;
+ 
+@@ -231,9 +264,14 @@ namespace dxvk::util {
+ 
+   private:
+ 
++    static constexpr size_t WindowSize = 64u << 10;
++
+     FileFlags     m_flags = { };
+     std::fstream  m_file;
+ 
++    std::vector<uint8_t> m_window;
++    size_t        m_windowOffset = 0u;
++
+   };
+ 
+   using FileImpl = StlFile;
+diff --git a/src/util/util_math.h b/src/util/util_math.h
+index 9276d93..a712940 100644
+--- a/src/util/util_math.h
++++ b/src/util/util_math.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cmath>
++#include <cstddef>
+ 
+ namespace dxvk {
+   
+diff --git a/src/util/util_version.h b/src/util/util_version.h
+index 995d8b9..712fa68 100644
+--- a/src/util/util_version.h
++++ b/src/util/util_version.h
+@@ -6,6 +6,14 @@
+ 
+ #include "util_string.h"
+ 
++// The FreeBSD SDK exposes device-number macros with these names.
++#ifdef major
++#undef major
++#endif
++#ifdef minor
++#undef minor
++#endif
++
+ namespace dxvk {
+ 
+   /**
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index f9d1e98..5380789 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -7,9 +7,17 @@
+ #include "../util/util_string.h"
+ #include "../util/util_win32_compat.h"
+ 
++#if defined(DXVK_PS4)
++// The app's vkGetInstanceProcAddr: RADV plus the VideoOut surface and swapchain (port/ps4_vk_wsi.cpp).
++extern "C" PFN_vkGetInstanceProcAddr dxvk_ps4_vk_get_instance_proc_addr(void);
++#endif
++
+ namespace dxvk::vk {
+ 
+   static std::pair<HMODULE, PFN_vkGetInstanceProcAddr> loadVulkanLibrary() {
++#if defined(DXVK_PS4)
++    return std::make_pair(HMODULE(nullptr), dxvk_ps4_vk_get_instance_proc_addr());
++#endif
+     static const std::array<const char*, 2> dllNames = {{
+ #ifdef _WIN32
+       "winevulkan.dll",
+diff --git a/src/wsi/meson.build b/src/wsi/meson.build
+index 1d88e2c..d7ba6da 100644
+--- a/src/wsi/meson.build
++++ b/src/wsi/meson.build
+@@ -13,6 +13,7 @@ wsi_src = [
+   'glfw/wsi_monitor_glfw.cpp',
+   'glfw/wsi_platform_glfw.cpp',
+   'glfw/wsi_window_glfw.cpp',
++  'ps4/wsi_platform_ps4.cpp',
+ ]
+ 
+ wsi_deps = [ dep_displayinfo ]
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+index 08f456e..c9a8cba 100644
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -20,6 +20,9 @@ namespace dxvk::wsi {
+ #endif
+ #if defined(DXVK_WSI_GLFW)
+     &GlfwWSI,
++#endif
++#if defined(DXVK_WSI_PS4)
++    &Ps4WSI,
+ #endif
+   };
+ 
+@@ -33,6 +36,8 @@ namespace dxvk::wsi {
+         // for other platforms however we _need_ to know which WSI to use!
+ #if defined(DXVK_WSI_WIN32)
+         hint = "Win32";
++#elif defined(DXVK_WSI_PS4)
++        hint = "PS4";
+ #else
+         throw DxvkError("DXVK_WSI_DRIVER environment variable unset");
+ #endif
+diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+index f1fae3f..0b40bc8 100644
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -123,6 +123,9 @@ namespace dxvk::wsi {
+ #if defined(DXVK_WSI_GLFW)
+   extern WsiBootstrap GlfwWSI;
+ #endif
++#if defined(DXVK_WSI_PS4)
++  extern WsiBootstrap Ps4WSI;
++#endif
+ 
+   void init();
+   void quit();
+diff --git a/src/wsi/ps4/wsi_platform_ps4.cpp b/src/wsi/ps4/wsi_platform_ps4.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/wsi/ps4/wsi_platform_ps4.cpp
+@@ -0,0 +1,262 @@
++#if defined(DXVK_WSI_PS4)
++
++// Both consoles expose one full-screen window. PS5 uses VK_KHR_display.
++// On PS4 the headless surface bridge presents through VideoOut.
++
++#include "../wsi_platform.h"
++#include "../wsi_monitor.h"
++#include "../wsi_window.h"
++
++#include "../../util/util_error.h"
++#include "../../util/util_string.h"
++#include "../../util/log/log.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace dxvk::wsi {
++
++  namespace {
++    constexpr uint32_t kWidth  = 1920;
++    constexpr uint32_t kHeight = 1080;
++    HMONITOR const kMonitor = reinterpret_cast<HMONITOR>(uintptr_t(1));
++
++#if defined(__PROSPERO__) && !defined(SSBU_PS5_OFFSCREEN)
++    template<typename T, typename F, typename... Args>
++    VkResult enumerate(std::vector<T>& values, F query, Args... args) {
++      VkResult result;
++      do {
++        uint32_t count = 0;
++        result = query(args..., &count, nullptr);
++        if (result != VK_SUCCESS)
++          return result;
++        values.resize(count);
++        if (!count)
++          return VK_SUCCESS;
++        result = query(args..., &count, values.data());
++        if (result == VK_SUCCESS)
++          values.resize(count);
++      } while (result == VK_INCOMPLETE);
++      return result;
++    }
++
++    VkResult createPs5Surface(PFN_vkGetInstanceProcAddr getProc, VkInstance instance, VkSurfaceKHR* surface) {
++      *surface = VK_NULL_HANDLE;
++#define LOAD_PROC(name) auto name = reinterpret_cast<PFN_##name>(getProc(instance, #name))
++      LOAD_PROC(vkEnumeratePhysicalDevices);
++      LOAD_PROC(vkGetPhysicalDeviceDisplayPropertiesKHR);
++      LOAD_PROC(vkGetPhysicalDeviceDisplayPlanePropertiesKHR);
++      LOAD_PROC(vkGetDisplayPlaneSupportedDisplaysKHR);
++      LOAD_PROC(vkGetDisplayModePropertiesKHR);
++      LOAD_PROC(vkGetDisplayPlaneCapabilitiesKHR);
++      LOAD_PROC(vkCreateDisplayPlaneSurfaceKHR);
++#undef LOAD_PROC
++      if (!vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceDisplayPropertiesKHR
++       || !vkGetPhysicalDeviceDisplayPlanePropertiesKHR || !vkGetDisplayPlaneSupportedDisplaysKHR
++       || !vkGetDisplayModePropertiesKHR || !vkGetDisplayPlaneCapabilitiesKHR || !vkCreateDisplayPlaneSurfaceKHR) {
++        Logger::err("PS5 WSI: missing VK_KHR_display entry points");
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++      }
++
++      std::vector<VkPhysicalDevice> devices;
++      VkResult result = enumerate(devices, vkEnumeratePhysicalDevices, instance);
++      if (result != VK_SUCCESS)
++        return result;
++
++      for (VkPhysicalDevice device : devices) {
++        std::vector<VkDisplayPropertiesKHR> displays;
++        result = enumerate(displays, vkGetPhysicalDeviceDisplayPropertiesKHR, device);
++        if (result != VK_SUCCESS)
++          return result;
++        std::vector<VkDisplayPlanePropertiesKHR> planes;
++        result = enumerate(planes, vkGetPhysicalDeviceDisplayPlanePropertiesKHR, device);
++        if (result != VK_SUCCESS)
++          return result;
++
++        for (uint32_t plane = 0; plane < planes.size(); ++plane) {
++          std::vector<VkDisplayKHR> supported;
++          result = enumerate(supported, vkGetDisplayPlaneSupportedDisplaysKHR, device, plane);
++          if (result != VK_SUCCESS)
++            return result;
++          for (const auto& display : displays) {
++            if ((planes[plane].currentDisplay && planes[plane].currentDisplay != display.display)
++             || !(display.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
++             || std::find(supported.begin(), supported.end(), display.display) == supported.end())
++              continue;
++
++            std::vector<VkDisplayModePropertiesKHR> modes;
++            result = enumerate(modes, vkGetDisplayModePropertiesKHR, device, display.display);
++            if (result != VK_SUCCESS)
++              return result;
++            // The DXGI monitor advertises 1080p60. Accept the fractional 59.94 Hz mode too.
++            for (const auto& mode : modes) {
++              const auto& params = mode.parameters;
++              if (params.visibleRegion.width != kWidth || params.visibleRegion.height != kHeight
++               || params.refreshRate < 59900 || params.refreshRate > 60100)
++                continue;
++              VkDisplayPlaneCapabilitiesKHR caps;
++              result = vkGetDisplayPlaneCapabilitiesKHR(device, mode.displayMode, plane, &caps);
++              if (result != VK_SUCCESS)
++                return result;
++              if (!caps.supportedAlpha
++               || caps.minSrcExtent.width > kWidth || caps.maxSrcExtent.width < kWidth
++               || caps.minSrcExtent.height > kHeight || caps.maxSrcExtent.height < kHeight
++               || caps.minDstExtent.width > kWidth || caps.maxDstExtent.width < kWidth
++               || caps.minDstExtent.height > kHeight || caps.maxDstExtent.height < kHeight)
++                continue;
++
++              VkDisplaySurfaceCreateInfoKHR info = { VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR };
++              info.displayMode = mode.displayMode;
++              info.planeIndex = plane;
++              info.planeStackIndex = planes[plane].currentStackIndex;
++              info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++              info.globalAlpha = 1.0f;
++              // Prefer opaque, the least significant defined alpha-mode bit.
++              info.alphaMode = static_cast<VkDisplayPlaneAlphaFlagBitsKHR>(caps.supportedAlpha & -caps.supportedAlpha);
++              info.imageExtent = params.visibleRegion;
++              return vkCreateDisplayPlaneSurfaceKHR(instance, &info, nullptr, surface);
++            }
++          }
++        }
++      }
++      Logger::err("PS5 WSI: no compatible 1080p60 display plane");
++      return VK_ERROR_INITIALIZATION_FAILED;
++    }
++#endif
++
++    void screenMode(WsiMode* pMode) {
++      pMode->width        = kWidth;
++      pMode->height       = kHeight;
++      pMode->refreshRate  = WsiRational { 60, 1 };
++      pMode->bitsPerPixel = 32;
++      pMode->interlaced   = false;
++    }
++  }
++
++  class Ps4WsiDriver : public WsiDriver {
++  public:
++    std::vector<const char *> getInstanceExtensions() override {
++#if defined(SSBU_PS5_OFFSCREEN)
++      return { VK_KHR_SURFACE_EXTENSION_NAME };
++#elif defined(__PROSPERO__)
++      return { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME };
++#else
++      return { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME };
++#endif
++    }
++
++    HMONITOR getDefaultMonitor() override { return kMonitor; }
++
++    HMONITOR enumMonitors(uint32_t index) override { return index == 0 ? kMonitor : nullptr; }
++
++    HMONITOR enumMonitors(const LUID *adapterLUID[], uint32_t numLUIDs, uint32_t index) override {
++      return enumMonitors(index);
++    }
++
++    bool getDisplayName(HMONITOR hMonitor, WCHAR (&Name)[32]) override {
++      if (hMonitor != kMonitor)
++        return false;
++      static const WCHAR name[] = L"\\\\.\\DISPLAY1";
++      std::memset(Name, 0, sizeof(Name));
++      std::memcpy(Name, name, sizeof(name));
++      return true;
++    }
++
++    bool getDesktopCoordinates(HMONITOR hMonitor, RECT* pRect) override {
++      if (hMonitor != kMonitor)
++        return false;
++      pRect->left = 0;
++      pRect->top = 0;
++      pRect->right = LONG(kWidth);
++      pRect->bottom = LONG(kHeight);
++      return true;
++    }
++
++    bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode* pMode) override {
++      if (hMonitor != kMonitor || modeNumber != 0)
++        return false;
++      screenMode(pMode);
++      return true;
++    }
++
++    bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
++      return getDisplayMode(hMonitor, 0, pMode);
++    }
++
++    bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
++      return getDisplayMode(hMonitor, 0, pMode);
++    }
++
++    WsiEdidData getMonitorEdid(HMONITOR hMonitor) override { return {}; }
++
++    void getWindowSize(HWND hWindow, uint32_t* pWidth, uint32_t* pHeight) override {
++      if (pWidth)
++        *pWidth = kWidth;
++      if (pHeight)
++        *pHeight = kHeight;
++    }
++
++    void resizeWindow(HWND hWindow, DxvkWindowState* pState, uint32_t width, uint32_t height) override { }
++
++    void saveWindowState(HWND hWindow, DxvkWindowState* pState, bool saveStyle) override { }
++
++    void restoreWindowState(HWND hWindow, DxvkWindowState* pState, bool restoreCoordinates) override { }
++
++    bool setWindowMode(HMONITOR hMonitor, HWND hWindow, DxvkWindowState* pState, const WsiMode& mode) override {
++      return hMonitor == kMonitor;
++    }
++
++    bool enterFullscreenMode(HMONITOR hMonitor, HWND hWindow, DxvkWindowState* pState, bool modeSwitch) override {
++      return hMonitor == kMonitor;
++    }
++
++    bool leaveFullscreenMode(HWND hWindow, DxvkWindowState* pState) override { return true; }
++
++    bool restoreDisplayMode() override { return true; }
++
++    HMONITOR getWindowMonitor(HWND hWindow) override { return kMonitor; }
++
++    bool isWindow(HWND hWindow) override { return hWindow != nullptr; }
++
++    bool isMinimized(HWND hWindow) override { return false; }
++
++    bool isOccluded(HWND hWindow) override { return false; }
++
++    void updateFullscreenWindow(HMONITOR hMonitor, HWND hWindow, bool forceTopmost) override { }
++
++    VkResult createSurface(
++            HWND                      hWindow,
++            PFN_vkGetInstanceProcAddr pfnVkGetInstanceProcAddr,
++            VkInstance                instance,
++            VkSurfaceKHR*             pSurface) override {
++#if defined(SSBU_PS5_OFFSCREEN)
++      *pSurface = VK_NULL_HANDLE;
++      return VK_ERROR_EXTENSION_NOT_PRESENT;
++#elif defined(__PROSPERO__)
++      return createPs5Surface(pfnVkGetInstanceProcAddr, instance, pSurface);
++#else
++      auto create = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
++        pfnVkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
++      if (!create) {
++        Logger::err("PS4 WSI: vkCreateHeadlessSurfaceEXT not found");
++        return VK_ERROR_EXTENSION_NOT_PRESENT;
++      }
++      VkHeadlessSurfaceCreateInfoEXT info = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT };
++      return create(instance, &info, nullptr, pSurface);
++#endif
++    }
++  };
++
++  static bool createPs4WsiDriver(WsiDriver **driver) {
++    *driver = new Ps4WsiDriver();
++    return true;
++  }
++
++  WsiBootstrap Ps4WSI = {
++    "PS4",
++    createPs4WsiDriver
++  };
++
++}
++
++#endif

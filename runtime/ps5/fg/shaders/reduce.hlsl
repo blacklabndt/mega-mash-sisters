@@ -30,6 +30,18 @@ cbuffer Fsr31rConstants : register(b0)
 Texture2D<float>     Depth     : register(t0);  // stored depth, R32_FLOAT view of the depth buffer
 RWTexture2D<float2> Motion : register(u0);
 RWTexture2D<float> ReducedDepth : register(u1);
+#ifdef ANY_SIZE
+// reduce_any.h: a depth of any size from Viewport's to twice that (3840x2160 gives the same texels as below). The nearest
+// of the at most 2x2 texels under the pixel.
+//   fxc /nologo /O3 /T cs_5_0 /E CSMain /D ANY_SIZE=1 /Fh reduce_any.h /Vn reduced_any_shader reduce.hlsl
+float nearest(uint2 p) {
+    uint2 size, out_size=(uint2)Viewport.xy;
+    Depth.GetDimensions(size.x,size.y);
+    uint2 a=p*size/out_size, b=((p+1)*size-1)/out_size;
+    return min(min(Depth.Load(int3(a,0)), Depth.Load(int3(b.x,a.y,0))),
+               min(Depth.Load(int3(a.x,b.y,0)), Depth.Load(int3(b,0))));
+}
+#else
 float nearest(uint2 p) {
     uint2 t=2*p;
     float d0=Depth.Load(int3(t,0));
@@ -38,6 +50,7 @@ float nearest(uint2 p) {
     float d3=Depth.Load(int3(t+uint2(1,1),0));
     return min(min(d0,d1), min(d2,d3));
 }
+#endif
 // Bit test, so the NaN / inf guards survive compiler float relaxations.
 bool Finite(float v)
 {

@@ -48,6 +48,6 @@ The window reads two files of the driver, and changes neither: `work/state/<stag
    `gui/settings.py` have no effect any more and can go.
 2. `THIRD-PARTY-NOTICES.md` and a folder `LICENSES` beside `rebuild5.py` do not exist yet. The Credits screen has buttons for both and says that they are missing.
    The list on that screen (`gui-web/src/credits.json`) was made by hand and has to be compared with them; `s40` has the list of the tools.
-3. `gui/times.json` has the times and sizes of one laptop. The one for s73 is an estimate, and all others should be renewed after the first full run.
+3. `gui/times.json` has the times and sizes of one laptop. Those for s46 (with a network) and s73 are estimates, and all others should be renewed after the first full run.
 4. Closing the window with a running build was tested with the stand-in only, not with the real tool.
 5. The window has the name and banner of the older tool. Whether they stay is the owner's choice.

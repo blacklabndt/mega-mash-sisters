@@ -5,7 +5,9 @@
  *
  * Copied from the PS5 payload SDK of mihawk-99 (revision 55a2de04e336) and
  * CHANGED for this port on 2026-12-14: reserve_range tries fixed places that
- * leave the game's own memory free. It may differ from the original elsewhere.
+ * leave the game's own memory free; and on 2026-12-25: the bytes in use are
+ * kept as a running total, so the statistics no longer walk every block.
+ * It may differ from the original elsewhere.
  *
  * One reserved range holds every segment dlmalloc maps (src/dlmalloc/
  * mspace.c). A segment is direct memory allocated for it and mapped at a
@@ -276,6 +278,34 @@ ps5_heap_owns(const void *pointer)
    return (uintptr_t)pointer - range_base < range_bytes;
 }
 
+/* The bytes in use, kept as they are taken and given back, so that a report need not count them. In several slots by
+ * the block's address: arenas have segments of their own, so threads of different arenas rarely share a slot. */
+#define TALLY_SLOTS 16
+static struct {
+   _Alignas(64) int64_t bytes;
+} tally[TALLY_SLOTS];
+
+static void
+tally_add(const void *pointer, int64_t bytes)
+{
+   __atomic_fetch_add(&tally[(uintptr_t)pointer >> 21 & (TALLY_SLOTS - 1)].bytes, bytes, __ATOMIC_RELAXED);
+}
+
+/* A block of the caller's, with its two words of dlmalloc's (FOOTERS). */
+static size_t
+block_bytes(const void *pointer)
+{
+   return mspace_usable_size(pointer) + 2 * sizeof(size_t);
+}
+
+static void *
+tally_taken(void *pointer)
+{
+   if (pointer)
+      tally_add(pointer, (int64_t)block_bytes(pointer));
+   return pointer;
+}
+
 void
 ps5_heap_stats(struct ps5_heap_stats *stats)
 {
@@ -290,10 +320,24 @@ ps5_heap_stats(struct ps5_heap_stats *stats)
    for (unsigned i = 0; i < HEAP_ARENAS; i++)
       stats->arenas += __atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2;
    stats->libc_fallbacks = __atomic_load_n(&libc_fallbacks, __ATOMIC_RELAXED);
-   stats->in_use_bytes = 0;
+   /* The running total: no arena is locked or walked. Slightly under the count below, which has the arenas' own
+    * records too. */
+   int64_t total = 0;
+   for (unsigned i = 0; i < TALLY_SLOTS; i++)
+      total += __atomic_load_n(&tally[i].bytes, __ATOMIC_RELAXED);
+   stats->in_use_bytes = total > 0 ? (size_t)total : 0;
+}
+
+/* The blocks in use counted one by one, for diagnosis only: 13 to 24 ms on the console with 0.5 to 0.7 GB in use, and an
+ * arena's own allocations and frees wait while it is counted. */
+size_t
+ps5p_heap_count_in_use(void)
+{
+   size_t bytes = 0;
    for (unsigned i = 0; i < HEAP_ARENAS; i++)
       if (__atomic_load_n(&arena_states[i], __ATOMIC_ACQUIRE) == 2)
-         stats->in_use_bytes += ps5p_mspace_in_use(arenas[i]);
+         bytes += ps5p_mspace_in_use(arenas[i]);
+   return bytes;
 }
 
 void
@@ -316,34 +360,44 @@ void *
 ps5_heap_malloc(size_t bytes)
 {
    const mspace space = title_heap();
-   return space ? mspace_malloc(space, bytes) : NULL;
+   return space ? tally_taken(mspace_malloc(space, bytes)) : NULL;
 }
 
 void *
 ps5_heap_calloc(size_t count, size_t bytes)
 {
    const mspace space = title_heap();
-   return space ? mspace_calloc(space, count, bytes) : NULL;
+   return space ? tally_taken(mspace_calloc(space, count, bytes)) : NULL;
 }
 
 void *
 ps5_heap_memalign(size_t alignment, size_t bytes)
 {
    const mspace space = title_heap();
-   return space ? mspace_memalign(space, alignment, bytes) : NULL;
+   return space ? tally_taken(mspace_memalign(space, alignment, bytes)) : NULL;
 }
 
 void *
 ps5_heap_realloc(void *pointer, size_t bytes)
 {
-   return pointer ? mspace_realloc(any_arena(), pointer, bytes) : ps5_heap_malloc(bytes);
+   if (!pointer)
+      return ps5_heap_malloc(bytes);
+   const size_t before = block_bytes(pointer);
+   void *const moved = mspace_realloc(any_arena(), pointer, bytes);
+   if (moved) {   /* (not resized: the old block is still there) */
+      tally_add(pointer, -(int64_t)before);
+      tally_taken(moved);
+   }
+   return moved;
 }
 
 void
 ps5_heap_free(void *pointer)
 {
-   if (pointer)
-      mspace_free(any_arena(), pointer);
+   if (!pointer)
+      return;
+   tally_add(pointer, -(int64_t)block_bytes(pointer));   /* (first: afterwards the block is no longer ours to read) */
+   mspace_free(any_arena(), pointer);
 }
 
 size_t

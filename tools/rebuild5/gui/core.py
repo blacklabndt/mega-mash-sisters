@@ -365,9 +365,8 @@ class Session:
             staged = parsers.read_json(places['output'] / 'staged.json') or {}
         shaders = [{'name': f.name, 'bytes': f.stat().st_size} for f in sorted(places['console-data'].glob('shadercache-*')) if f.suffix in ('.pak', '.bin')] \
             if 'console-data' in places else []
-        facts = {name: staged.get(name) for name in ('title_id', 'title_name', 'variant', 'eboot_sha256', 'bytes', 'files')} if 'app' in places else None
-        return {'output': values.get('output', ''), 'app': facts, 'other_variant': bool(facts and facts['variant'] != values.get('variant')),
-                'shaders': shaders, 'places': sorted(places)}
+        facts = {name: staged.get(name) for name in ('title_id', 'title_name', 'eboot_sha256', 'bytes', 'files')} if 'app' in places else None
+        return {'output': values.get('output', ''), 'app': facts, 'shaders': shaders, 'places': sorted(places)}
 
     def output(self, what='output'):
         with self.lock:
@@ -400,12 +399,11 @@ class Session:
             lines = [entry for entry in self.log if entry[0] >= start][:2000]
             stages = self._stage_view()
             percent, left = self._progress(stages)
-            variant = next(f for f in self.settings.fields() if f['name'] == 'variant')
             return {
                 'problem': None, 'ready': bool(self.stages),
                 'window': {**self.window, 'dark': self.settings.memory.get('dark')},
-                'choice': {'work': values.get('work', ''), 'whole': self.whole, 'first': self.first, 'last': self.last, 'variant': variant['value'],
-                           'variants': variant['choices'], 'package': bool(values.get('package'))},
+                'choice': {'work': values.get('work', ''), 'whole': self.whole, 'first': self.first, 'last': self.last,
+                           'package': bool(values.get('package'))},
                 'plan': self._plan(), 'stages': stages, 'check': self._check_view(),
                 'build': {'running': bool(build), 'dry': self.dry, 'current': self.tracker.current() if self.tracker else None,
                           'seconds': time.time() - self.started if build else None, 'outcome': self.outcome,

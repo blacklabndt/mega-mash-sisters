@@ -8,14 +8,18 @@
  * other files' (effects) that several files have, 2 those in one file only (play uses 5-30 % of them; after the used list's).
  * What is not done when the scene's first picture comes is waited for there, before the fight, SCENE_HOLD_MS at most;
  * after that a draw is skipped until its shaders are ready, as before. Without the file nothing changes.
- * The first start makes the most shared ones beforehand (gpu_prepare.h), so the wait is short, and during a fight only
- * materials are made ahead: the effects made there cost it frames, and most were never drawn. */
+ * The first start makes the most shared ones beforehand (gpu_prepare.h), so the wait is short.
+ *
+ * During a fight (game_battle_on: its first battle frame until it is over) nothing of this runs: no job starts, the extra
+ * threads sleep until the fight is over, the game's own queue is as without this file, a file read and a shader taken
+ * are only noted down, and what was queued goes on after it. The "fight over" line counts what ran all the same. */
 #define SCENE_CLASSES 3
 #define SCENE_HOLD_MS 6000       /* (SSBU_SCENE_HOLD_MS) */
 #define SCENE_MAX 5000           /* (SSBU_SCENE_MAX) programs made ahead in one run: DXVK keeps each one's memory, some 60-100 KB */
 #define SCENE_REST_MAX 1500      /* of class 2 */
 #define SCENE_THREADS 4          /* (SSBU_SCENE_THREADS) more compiler threads, only while no fight is on */
-#define SCENE_FIGHT_RUNNING 1    /* jobs at once during a fight, of class 0 only */
+#define SCENE_LATE 8192          /* reads noted down during a fight */
+#define SCENE_NOTES 1024         /* shaders taken during a fight, for the used list */
 #define SCENE_EARLY 4096
 typedef struct { u64 offset; u32 stored, first, count, kind; } SceneFile;
 typedef struct { u64 hash, tables; u32 vs_outputs, stage, bytes, zero; } SceneProgram;
@@ -40,6 +44,13 @@ static struct { u64 pos, size; } scene_early[SCENE_EARLY];
 static u32 scene_nearly;
 static volatile LONG scene_open_done;
 static u64 scene_io_at, scene_io_bytes, scene_io_before;
+int game_battle_on(void);   /* hle_fight_test.c */
+static struct { u64 pos, size; } scene_late[SCENE_LATE];   /* (under scene_lock) */
+static char (*scene_notes)[1200];
+static volatile LONG scene_nlate, scene_nnotes, scene_late_lost;
+/* what ran during the fight that is on (scene_present says it at its end) */
+static volatile LONG fight_started, fight_wakeups, fight_reads;
+static volatile LONG64 fight_hook_ns, scene_last_end_ns;
 
 /* (under jobs_lock) */
 static void scene_push(u32 program, u32 kind) {
@@ -71,13 +82,27 @@ static void scene_take_read(u64 pos, u64 size) {
         }
         ReleaseSRWLockExclusive(&jobs_lock);
     }
-    if (any) WakeAllConditionVariable(&jobs_cv);
+    if (any && !game_battle_on()) {
+        WakeAllConditionVariable(&jobs_cv);
+        WakeAllConditionVariable(&scene_cv);
+    }
 }
 
 /* (hle_fs.c, any thread of the game) size bytes of data.arc at pos are being read. */
 void gfx_rom_read(u64 pos, u64 size) {
     LONG open = scene_open_done;
     if (open < 0) return;
+    if (open > 0 && game_battle_on()) {   /* (looked up after the fight: scene_catch_up) */
+        u64 t0 = rt_clock_ns();
+        LONG n = InterlockedIncrement(&scene_nlate) - 1;
+        if (n < SCENE_LATE) {
+            scene_late[n].pos = pos;
+            __atomic_store_n(&scene_late[n].size, size, __ATOMIC_RELEASE);
+        } else InterlockedIncrement(&scene_late_lost);
+        InterlockedIncrement(&fight_reads);
+        InterlockedAdd64(&fight_hook_ns, (LONG64)(rt_clock_ns() - t0));
+        return;
+    }
     AcquireSRWLockExclusive(&scene_lock);
     u64 now = GetTickCount64();
     if (now - scene_io_at >= 500) {
@@ -104,15 +129,44 @@ static int scene_loading(void) {
     return bytes > 2u << 20;
 }
 
-/* (under jobs_lock) the class a thread may take a job of now, -1: none */
+/* (under jobs_lock) the class a thread may take a job of now, -1: none, or a fight is on */
 static int scene_class(void) {
-    int fight = game_fight_on();
-    LONG running = scene_running[0] + scene_running[1] + scene_running[2];
-    for (int c = 0; c < SCENE_CLASSES; c++) {
-        if (scene_head[c] == scene_tail[c]) continue;
-        if (!fight || (c == 0 && running < SCENE_FIGHT_RUNNING)) return c;
-    }
+    if (game_battle_on()) return -1;
+    for (int c = 0; c < SCENE_CLASSES; c++) if (scene_head[c] != scene_tail[c]) return c;
     return -1;
+}
+/* What a fight noted down (an extra thread, or the render thread at the fight's end if there is none). */
+static void scene_catch_up(void) {
+    static SRWLOCK one = SRWLOCK_INIT;
+    if (!scene_nlate && !scene_nnotes) return;
+    AcquireSRWLockExclusive(&one);
+    LONG n = scene_nlate;
+    for (LONG i = 0; i < n && i < SCENE_LATE; i++) {
+        u64 size = __atomic_exchange_n(&scene_late[i].size, 0, __ATOMIC_ACQUIRE);
+        if (size) scene_take_read(scene_late[i].pos, size);
+    }
+    scene_fresh = 0;   /* (the fight's own files: no scene to wait for) */
+    InterlockedCompareExchange(&scene_nlate, 0, n);   /* (another was added meanwhile: looked at again next time) */
+    LONG k = InterlockedExchange(&scene_nnotes, 0);
+    for (LONG i = 0; i < k && i < SCENE_NOTES; i++) {
+        if (!scene_notes[i][0]) continue;
+        cache_touch(scene_notes[i]);
+        used_note(scene_notes[i]);
+        scene_notes[i][0] = 0;
+    }
+    ReleaseSRWLockExclusive(&one);
+}
+/* (find_shader_ex, scene_give) The game has a shader made ahead: into the used list, after the fight if one is on. */
+static void scene_took(const char *path) {
+    if (scene_open_done > 0 && scene_notes && game_battle_on()) {
+        u64 t0 = rt_clock_ns();
+        LONG n = InterlockedIncrement(&scene_nnotes) - 1;
+        if (n < SCENE_NOTES) snprintf(scene_notes[n], sizeof scene_notes[n], "%s", path);
+        InterlockedAdd64(&fight_hook_ns, (LONG64)(rt_clock_ns() - t0));
+        return;
+    }
+    cache_touch(path);
+    used_note(path);
 }
 /* (under jobs_lock) a program of the class; ~0: its place was an old one */
 static u32 scene_pop(int c) {
@@ -154,6 +208,8 @@ static int scene_make(struct Compiler *me, u32 program) {
 
 /* (on a compiler thread) */
 static void scene_job(struct Compiler *me, u32 program, int c) {
+    if (!scene_max) return;   /* (SSBU_SCENE_MAX=0: all of this but the shaders themselves, to measure) */
+    if (game_battle_on()) InterlockedIncrement(&fight_started);
     LONG made = scene_made[0] + scene_made[1] + scene_made[2];
     if (c == 2 && (scene_made[2] >= SCENE_REST_MAX || made >= scene_max)) return;
     if (made >= scene_max + (c == 0 ? 1000 : 0)) {
@@ -162,12 +218,14 @@ static void scene_job(struct Compiler *me, u32 program, int c) {
         return;
     }
     if (scene_make(me, program)) InterlockedIncrement(&scene_made[c]);
+    InterlockedExchange64(&scene_last_end_ns, (LONG64)rt_clock_ns());
 }
 
 /* The game asks for a program a prewarm job is making right now: that job gives it the object (scene_give), instead of
  * a second compile beside it. */
 static int scene_ask(Shader *s) {
     if (!prewarm_table) return 0;
+    if (game_battle_on() && !(scene_running[0] | scene_running[1] | scene_running[2])) return 0;   /* (none is being made) */
     int waits = 0;
     AcquireSRWLockExclusive(&prewarm_lock);
     Prewarm *p = prewarm_slot(s->stage, s->hash, s->vs_outputs, s->table_hash, 0);
@@ -187,7 +245,7 @@ static void scene_give(Shader *s, void *obj) {
     if (obj) {
         char path[1200];
         cache_path(s, path, sizeof path);
-        used_note(path);
+        scene_took(path);
         s->obj = obj;
         free(s->hlsl);
         s->hlsl = NULL;
@@ -261,6 +319,7 @@ static void scene_open(void) {
     memset(scene_where, SCENE_NEW, head.programs);
     scene_nprograms = head.programs;
     scene_nfiles = head.files;
+    scene_notes = calloc(SCENE_NOTES, sizeof *scene_notes);
     scene_prepare = scene_refs + head.refs - head.prepare;
     scene_nprepare = head.prepare;
     scene_key = scene_pack_hash(scene_hash(14695981039346656037ull, all, (size_t)size));
@@ -280,6 +339,7 @@ static void scene_open(void) {
             scene_nfiles, scene_nprograms, path, early, (long)scene_files_read, (unsigned long long)scene_hold_ms);
 }
 
+static int scene_nextra;
 static DWORD WINAPI compiler_main(void *arg);
 static void scene_threads(void) {
     static struct Compiler more[8];
@@ -292,6 +352,7 @@ static void scene_threads(void) {
         if (!t) break;
         CloseHandle(t);
     }
+    scene_nextra = n;
     fprintf(stderr, "[scene] %d more compiler threads while no fight is on\n", n);
 }
 
@@ -301,16 +362,18 @@ void watchdog_pause(int on);   /* debug_watchdog.c */
 static void scene_present(void) {
     static int fought;
     static u64 last_skips, part_skips, part_held, budget;
-    static LONG part_missed, part_given;
+    static LONG part_missed, part_given, running_then;
+    static u64 fight_ns, presents;
     if (scene_open_done <= 0) return;
-    int fight = game_fight_on() != 0;
+    int fight = game_battle_on() != 0;
+    if (fight && fought) { presents++; return; }   /* (all there is to do at a fight's presents) */
     u64 skipped = gfx_skip_shader - last_skips;
     last_skips = gfx_skip_shader;
     if (fight != fought) {
         fought = fight;
         LONG made = scene_made[0] + scene_made[1] + scene_made[2];
         fprintf(stderr, "[scene] %s: draws skipped=%llu, shaders asked for and not there=%ld, given while being made=%ld, held_ms=%llu; so far files=%ld "
-                        "materials=%ld effects=%ld common=%ld average_us=%llu; to come materials=%ld effects=%ld common=%ld pending=%ld\n",
+                        "materials=%ld effects=%ld one_file=%ld average_us=%llu; to come materials=%ld effects=%ld one_file=%ld pending=%ld\n",
                 fight ? "fight starts, since the last one" : "fight over, during it", (unsigned long long)(gfx_skip_shader - part_skips),
                 (long)(scene_missed - part_missed), (long)(scene_given - part_given), (unsigned long long)part_held, (long)scene_files_read,
                 (long)scene_made[0], (long)scene_made[1], (long)scene_made[2], (unsigned long long)(scene_driver_ns / (made ? made : 1) / 1000),
@@ -319,6 +382,30 @@ static void scene_present(void) {
         part_missed = scene_missed;
         part_given = scene_given;
         part_held = 0;
+        if (fight) {
+            fight_ns = rt_clock_ns();
+            running_then = scene_running[0] + scene_running[1] + scene_running[2];
+            presents = 0;
+            fprintf(stderr, "[scene] during the fight nothing is made ahead; being made at its first frame=%ld\n", (long)running_then);
+        } else {
+            LONG64 after = scene_last_end_ns - (LONG64)fight_ns;
+            fprintf(stderr, "[scene] in the fight: warm compiles started=%ld, extra-thread wakeups=%ld, hooks_us=%llu (%ld reads and %ld shaders noted down); "
+                            "%ld begun before it, the last done %lld ms into it; %llu presents\n",
+                    (long)fight_started, (long)fight_wakeups, (unsigned long long)(fight_hook_ns / 1000), (long)fight_reads, (long)scene_nnotes,
+                    (long)running_then, running_then && after > 0 ? (long long)(after / 1000000) : 0ll, (unsigned long long)presents);
+            if (scene_late_lost) fprintf(stderr, "[scene] %ld reads of the fight not noted down (over %d)\n", (long)InterlockedExchange(&scene_late_lost, 0), SCENE_LATE);
+            fight_started = fight_wakeups = fight_reads = 0;   /* (cleared here: the next fight counts from its very start) */
+            fight_hook_ns = 0;
+            if (!scene_nextra) scene_catch_up();
+            /* (here the threads that slept through the fight go on) */
+            AcquireSRWLockExclusive(&jobs_lock);
+            ReleaseSRWLockExclusive(&jobs_lock);
+            WakeAllConditionVariable(&jobs_cv);
+            WakeAllConditionVariable(&scene_cv);
+            budget = 0;   /* (the fight's skips and what it left to make do not hold the pictures after it) */
+            scene_fresh = 0;
+            return;
+        }
     }
     if (fight || !skipped || net_match_now()) return;
     LONG coming = scene_waiting[0] + scene_waiting[1] + scene_running[0] + scene_running[1], asked = compiles_pending;
@@ -328,7 +415,7 @@ static void scene_present(void) {
     if (!budget) return;
     u64 t0 = GetTickCount64(), held;
     watchdog_pause(1);
-    while ((held = GetTickCount64() - t0) < budget &&
+    while ((held = GetTickCount64() - t0) < budget && !game_battle_on() &&
            (compiles_pending || scene_waiting[0] + scene_waiting[1] + scene_running[0] + scene_running[1] > 0)) Sleep(2);
     watchdog_pause(0);
     int capped = held >= budget;

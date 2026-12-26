@@ -1,0 +1,13 @@
+diff --git a/edid.c b/edid.c
+index 3101e8a..c363106 100644
+--- a/edid.c
++++ b/edid.c
+@@ -795,7 +795,7 @@ static const uint8_t established_timings_iii[] = {
+ 	0x49, /* 1920 x 1440 @ 60 Hz */
+ 	0x4a, /* 1920 x 1440 @ 75 Hz */
+ };
+-static_assert(EDID_MAX_DESCRIPTOR_ESTABLISHED_TIMING_III_COUNT
++_Static_assert(EDID_MAX_DESCRIPTOR_ESTABLISHED_TIMING_III_COUNT
+ 	      == sizeof(established_timings_iii) / sizeof(established_timings_iii[0]),
+ 	      "Invalid number of established timings III in table");
+ 

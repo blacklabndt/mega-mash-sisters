@@ -86,11 +86,11 @@ class ToolFiles(unittest.TestCase):
             self.assertEqual(mine.config_for_run(), mine.base_file())
             values = {f['name']: f['value'] for f in mine.fields()}
             self.assertEqual(settings.SECTIONS.keys() - {f['section'] for f in mine.fields()}, {'other'})
-            values.update(game_base='E:\\my-game\\Player\'s "games" #1', firmware='E:\\my-game\\\u00fc', variant='4k120', jobs=7, game_dlc='')
+            values.update(game_base='E:\\my-game\\Player\'s "games" #1', firmware='E:\\my-game\\\u00fc', jobs=7, game_dlc='')
             mine.save_changes(values)
             file = mine.config_for_run()
             data, old = settings.flat(tomllib.loads(file.read_text(encoding='utf-8'))), mine.base_values()
-            wanted = {**old, 'game_base': values['game_base'], 'firmware': values['firmware'], 'variant': '4k120', 'jobs': 7}
+            wanted = {**old, 'game_base': values['game_base'], 'firmware': values['firmware'], 'jobs': 7}
             wanted.pop('game_dlc', None)
             self.assertEqual(data, {n: v for n, v in wanted.items() if v != ''})
             self.assertEqual((file.parent, mine.base_file().read_bytes()), (Path(folder), before))

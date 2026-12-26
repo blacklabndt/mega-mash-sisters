@@ -15,7 +15,7 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from common import KEYS, VARIANTS, Config, Problem  # noqa: E402
+from common import KEYS, Config, Problem  # noqa: E402
 
 from parsers import read_json  # noqa: E402
 
@@ -26,16 +26,16 @@ LABELS = {
     'game_base': 'Base game file', 'game_update': 'Update 13.0.5 file', 'game_dlc': 'Folder with your DLC', 'keys': 'Folder with your keys',
     'firmware': 'Folder with your firmware', 'work': 'Work folder', 'output': 'Output folder', 'port_source': 'Folder with the source',
     'port_url': 'Address of the source', 'port_commit': 'Version of the source', 'python': 'Python', 'git': 'Git',
-    'deps': 'PS5 toolchain', 'dxvk': 'DXVK source', 'vkd3d': 'vkd3d source', 'fsr_sdk': 'AMD FSR kit', 'base_tree': 'Helper sources',
-    'pwsh': 'PowerShell 7', 'package_tool': 'Package maker', 'package_keys': 'Values for the package maker', 'vcvars': 'Visual Studio build tools',
-    'clang_cl': 'Compiler for Windows', 'game_python': 'Python for the game files', 'variant': 'Picture', 'jobs': 'Programs at once', 'libraries': 'Libraries', 'title_id': 'Title id',
+    'deps': 'PS5 toolchain', 'downloads': 'Folder with downloaded archives', 'dxvk': 'Own copy of DXVK', 'fsr_sdk': 'Own copy of the AMD FSR kit',
+    'package_tool': 'Package maker', 'package_keys': 'Values for the package maker', 'vcvars': 'Visual Studio build tools',
+    'clang_cl': 'Compiler for Windows', 'game_python': 'Python for the game files', 'jobs': 'Programs at once', 'title_id': 'Title id',
     'title_name': 'Name on the home screen', 'icon': 'Picture on the home screen', 'data_folder': 'Folder for saves on the console',
     'package': 'Make an install package', 'package_full': 'Game data in the package', 'package_keep_free': 'GB to keep free',
     'verify_inputs': 'Test the game files for damage'}
-CHOICES = {'variant': dict(VARIANTS), 'libraries': {'ready': 'use the finished ones', 'build': 'compile them'}}
+CHOICES = {}                        # settings with a fixed list of values: {name: {value: words}}
 # Settings that may be left out: 'maybe' says when they are needed.
-OPTIONAL = {'game_dlc', 'port_source', 'port_url', 'port_commit', 'python', 'git', 'dxvk', 'vkd3d', 'pwsh', 'package_tool', 'package_keys', 'vcvars', 'clang_cl', 'icon', 'game_python'}
-FILES = {'game_base', 'game_update', 'python', 'git', 'pwsh', 'package_tool', 'package_keys', 'vcvars', 'clang_cl', 'icon', 'game_python'}
+OPTIONAL = {'game_dlc', 'port_source', 'port_url', 'port_commit', 'python', 'git', 'downloads', 'dxvk', 'fsr_sdk', 'package_tool', 'package_keys', 'vcvars', 'clang_cl', 'icon', 'game_python'}
+FILES = {'game_base', 'game_update', 'python', 'git', 'package_tool', 'package_keys', 'vcvars', 'clang_cl', 'icon', 'game_python'}
 NUMBERS = {'jobs': (1, 64), 'package_keep_free': (0, 100_000)}
 MORE = [('tools', 'game_python', 'path'), ('tools', 'vcvars', 'path'), ('tools', 'clang_cl', 'path'), ('options', 'verify_inputs', 'switch')]
 # MORE: known to the stages, not to common.py
@@ -124,7 +124,7 @@ class Settings:
 
     def whole(self, name, value):
         text = os.path.expandvars(os.path.expanduser(str(value)))
-        if not text or Path(text).is_absolute() or name in ('git', 'pwsh') and Path(text).parent == Path('.'):
+        if not text or Path(text).is_absolute() or name == 'git' and Path(text).parent == Path('.'):
             return text
         return str((self.base_file().parent / text).resolve())
 
@@ -200,7 +200,7 @@ def cleaned(field, value):
             raise ValueError(f'{label}: this choice is not known.')
         return value
     if kind in ('file', 'folder') and value:
-        if not (Path(value).is_absolute() or field['name'] in ('git', 'pwsh') and value == field['original']):
+        if not (Path(value).is_absolute() or field['name'] == 'git' and value == field['original']):
             raise ValueError(f'{label}: give the whole path, starting with the drive.')
     return value
 
@@ -212,7 +212,7 @@ def found(field):
         return None                         # the tool makes these two itself
     if not value:
         return None if field['optional'] else False
-    if field['name'] in ('git', 'pwsh') and Path(value).parent == Path('.'):
+    if field['name'] == 'git' and Path(value).parent == Path('.'):
         return None                         # Windows looks for it
     if field['name'] == 'keys':
         return Path(value).exists()         # the folder, or the file in it

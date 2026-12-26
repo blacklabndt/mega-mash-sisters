@@ -24,9 +24,9 @@ sys.path.insert(0, str(HERE))
 import common
 from common import Problem
 
-# The order is that of the numbers, with two exceptions: the tools and the port's source are needed by every stage, so they come first,
+# The order is that of the numbers, with two exceptions: the tools, the port's source and the libraries need no game, so they come first,
 # and the package is made of the finished application folder, so it comes last.
-FIRST, LAST = (40, 45), (65,)
+FIRST, LAST = (40, 45, 46, 47), (65,)
 
 
 class Stage:

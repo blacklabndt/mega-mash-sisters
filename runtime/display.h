@@ -73,6 +73,12 @@ int display_renderer(void);
  * fsr: AMD FidelityFX Super Resolution 1.0 (its edge-adaptive upscale, then its sharpening, fsr_sharpness
  * stops below the strongest: 0-2). Both read at each present (the menu changes them while playing). */
 enum { UPSCALE_BILINEAR, UPSCALE_FSR };
+#ifdef SSBU_PS5   /* (an index of ps5/resolution.h's table: this run's, and the one the menu saved for the next start) */
+int display_resolution(void);
+int display_resolution_saved(void);
+void display_set_resolution(int index);
+const char *display_resolution_from(void);
+#endif
 int display_upscaler(void);
 float display_fsr_sharpness(void);
 /* The renderer says whether the swap chain can tear (for VRR); the flags each Present gets. */

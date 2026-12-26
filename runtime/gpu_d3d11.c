@@ -304,12 +304,20 @@ static int scale_skipped(u32 w, u32 h) {
     return 0;
 }
 
+#include "ps5/diag_cost.h"
 /* The render scale display.ini asks for (auto: the picture's height in the window as it is now, over
  * the game's 1080). Taken at the start and, when it changes (the menu, the window's size, the picture's
  * shape), at a present: render targets are made again at it. */
+#ifdef PS5_FRAME_GEN
+#include "ps5/resolution.h"
+/* The PS5's build with the 4K output: display.ini's resolution, the same for the whole run (ps5/resolution.h). A change
+ * while running would drop every target, also those the game draws once and keeps. */
+static float scale_wanted(void) { return ps5_resolution_scale(display_resolution()); }
+static u32 lm_w = 3840, lm_h = 2160;   /* (ps5/fg/layer.h) the size of the game's 1920x1080 targets, from init on */
+#else
 static float scale_wanted(void) {
     float scale = display_render_scale();
-#ifdef SSBU_TEST_1440   /* (the port's test builds: a fixed scale) */
+#ifdef SSBU_TEST_1440  /* (the port's test builds: a fixed scale) */
 #if defined(SSBU_TEST_FSR_SPATIAL)
     scale = 4.0f / 3.0f;
 #elif defined(SSBU_TEST_NATIVE_4K)
@@ -335,6 +343,7 @@ static float scale_wanted(void) {
     if (scale < 0.5f || scale > 4) scale = 1;
     return scale;
 }
+#endif
 
 /* The host size of a w x h render target. It depends on the game's size only (never the format
  * or depth), so a colour target and the depth target drawn with it always match, as Direct3D
@@ -887,6 +896,10 @@ static void debug_messages(void) {}
 #if defined(SCENE_WARM) && !defined(PS5_NO_PREPARE)
 static void prepare_run(void);
 #endif
+#ifdef SSBU_PS5
+static void stall_probe_start(void);
+static void late_start(void);
+#endif
 static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&lock);
@@ -1027,6 +1040,14 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     display_set_tearing(tearing != FALSE);
     DXGI_SWAP_CHAIN_DESC1 sd = {0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, FALSE, {1, 0}, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2,
                                 DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_ALPHA_MODE_UNSPECIFIED, swapchain_flags};
+#ifdef PS5_FRAME_GEN
+    {   /* SSBU_PRESENT_QUEUE=3: a present waits for the one three before it, not two (DXVK takes the least of this count and
+         * the frame latency). With generated pictures two presents are only one frame of the game's. */
+        const char *queue = getenv("SSBU_PRESENT_QUEUE");
+        if (queue && !strcmp(queue, "3")) sd.BufferCount = 3;
+        fprintf(stderr, "[present-queue] %u\n", sd.BufferCount);
+    }
+#endif
     if (FAILED(IDXGIFactory2_CreateSwapChainForHwnd(factory, (IUnknown *)dev, window, &sd, NULL, NULL, &swapchain))) {
         fprintf(stderr, "[gfx] cannot create the swap chain\n");
         return TRUE;
@@ -1069,6 +1090,9 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     DXGI_SWAP_CHAIN_DESC1 scd;
     u32 pw, ph;
     scaled_size(1920, 1080, &pw, &ph);
+#ifdef PS5_FRAME_GEN
+    lm_w = pw; lm_h = ph;
+#endif
     if (!make_final(pw, ph)) {
         fprintf(stderr, "[gfx] cannot create the picture's texture\n");
         return TRUE;
@@ -1079,7 +1103,11 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     unsigned fx, fy, fw = 0, fh = 0;
     if (SUCCEEDED(IDXGISwapChain1_GetDesc1(swapchain, &scd)))
         display_fit(scd.Width, scd.Height, &fx, &fy, &fw, &fh);
-    if (render_scale < 1.0f || pw < fw || ph < fh) {
+    int smaller = render_scale < 1.0f || pw < fw || ph < fh;
+#ifdef PS5_FRAME_GEN
+    smaller |= display_resolution() != PS5_RESOLUTION_4K;
+#endif
+    if (smaller) {
         u64 t0 = rt_clock_ns();
         easu_ps = try_pixel_shader(FSR_HLSL, "easu");
         rcas_ps = easu_ps ? try_pixel_shader(FSR_HLSL, "rcas") : NULL;
@@ -1088,6 +1116,13 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
         fprintf(stderr, "[gfx] FSR 1 %s (%.1f s); upscaler now %s\n", fsr_cb ? "ready" : "not available: stretched bilinear",
                 (rt_clock_ns() - t0) / 1e9, fsr_selected() && fsr_cb ? "FSR 1" : "bilinear");
     }
+#ifdef PS5_FRAME_GEN
+    {
+        char how[80];
+        ps5_resolution_scaling(how, sizeof how, pw, ph, fw, fh, fsr_selected() && fsr_cb, display_fsr_sharpness());
+        fprintf(stderr, "[settings] resolution = %ux%u (render), output %ux%u, scaling = %s (from %s)\n", pw, ph, fw, fh, how, display_resolution_from());
+    }
+#endif
     pack_open();
     if (pack_count) used_open();
 #ifdef SCENE_WARM
@@ -1099,6 +1134,10 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     start_compilers();
 #ifdef SCENE_WARM
     scene_threads();
+#endif
+#ifdef SSBU_PS5
+    late_start();          /* (ps5/late_write.h) */
+    stall_probe_start();   /* (ps5/stall_probe.h: a test's, off) */
 #endif
     if (warm_mode) warm_start();
     /* The prewarm is for a driver that compiles a shader when it is created (NVIDIA's Direct3D:
@@ -1787,13 +1826,46 @@ static void used_open(void) {
     fprintf(stderr, "[gfx] %u shader programs used here before (%s)\n", used_loaded, path);
 }
 
+#ifdef SSBU_PS5   /* (the lines not yet in the file: a small write can take a second there, and the shader waited for it) */
+static int late_on(void);   /* ps5/late_write.h */
+static char *used_late;
+static size_t used_late_n, used_late_cap;
+static int used_keep(const char *base) {   /* (under used_lock) */
+    size_t n = strlen(base) + 1;
+    if (!late_on()) return 0;
+    if (used_late_n + n > used_late_cap) {
+        size_t cap = used_late_cap * 2 + n + 4096;
+        char *more = realloc(used_late, cap);
+        if (!more) return 0;
+        used_late = more;
+        used_late_cap = cap;
+    }
+    memcpy(used_late + used_late_n, base, n - 1);
+    used_late[used_late_n + n - 1] = '\n';
+    used_late_n += n;
+    return 1;
+}
+static void used_late_flush(void) {   /* (one thread's: late_write.h) */
+    AcquireSRWLockExclusive(&used_lock);
+    char *text = used_late;
+    size_t n = used_late_n;
+    used_late = NULL;
+    used_late_n = used_late_cap = 0;
+    ReleaseSRWLockExclusive(&used_lock);
+    if (n && used_file) { fwrite(text, 1, n, used_file); fflush(used_file); }
+    free(text);
+}
+#else
+static int used_keep(const char *base) { (void)base; return 0; }
+#endif
+
 /* A program the game now has: into the list if new. */
 static void used_note(const char *path) {
     if (!used_set) return;
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
     AcquireSRWLockExclusive(&used_lock);
-    if (used_insert(base) && used_file) { fprintf(used_file, "%s\n", base); fflush(used_file); }
+    if (used_insert(base) && used_file && !used_keep(base)) { fprintf(used_file, "%s\n", base); fflush(used_file); }
     ReleaseSRWLockExclusive(&used_lock);
 }
 
@@ -2323,8 +2395,14 @@ static LONG make_ready(struct Compiler *me, Shader *s) {
     return state;
 }
 
+#ifdef SSBU_PS5
+#include "ps5/late_write.h"
+#endif
 #ifdef SCENE_WARM
 #include "gpu_scene_warm.h"
+#endif
+#ifdef SSBU_PS5
+#include "ps5/stall_probe.h"
 #endif
 
 static DWORD WINAPI compiler_main(void *arg) {
@@ -2340,21 +2418,27 @@ static DWORD WINAPI compiler_main(void *arg) {
      * that its draw waits for waited its whole 250 ms, frame after frame (v00.20: 6 fps at a match's start) */
     int compiles = prewarms || ncompilers < 3;
     for (;;) {
+#ifdef SCENE_WARM
+        if (me->extra && !game_battle_on()) scene_catch_up();
+#endif
         AcquireSRWLockExclusive(&jobs_lock);
 #ifdef SCENE_WARM
         int q, part;   /* (4: a program of class part, gpu_scene_warm.h) */
         for (;;) {
             part = prewarms ? scene_class() : -1;
-            if (me->extra) q = game_fight_on() ? -1 : job_queue[0].head ? 0 : part >= 0 ? 4 : -1;
+            if (me->extra) q = game_battle_on() ? -1 : job_queue[0].head ? 0 : part >= 0 ? 4 : -1;
             else q = job_queue[0].head ? 0 : compiles && job_queue[1].head ? 1 : decode_queue.head ? 3 : part == 0 || part == 1 ? 4
                    : prewarms && job_queue[2].head && prewarm_room() ? 2 : part >= 0 ? 4 : -1;
             if (q >= 0) break;
-            /* (a fight's start and end wake nobody: the threads they concern look now and then. The extra ones have a
-             * variable of their own, which nobody wakes: a job woken for on jobs_cv may be one they do not take) */
-            int held = prewarms && (scene_waiting[0] || scene_waiting[1] || scene_waiting[2]);
-            if (me->extra) SleepConditionVariableSRW(&scene_cv, &jobs_lock, game_fight_on() ? 100 : 20, 0);
-            else SleepConditionVariableSRW(&jobs_cv, &jobs_lock, held ? 100 : INFINITE, 0);
+            /* (the extra ones have a variable of their own, woken only outside a fight: enqueue_shader, scene_take_read,
+             * and scene_present at a fight's end, which wakes the others for what waited too) */
+            if (me->extra) {
+                SleepConditionVariableSRW(&scene_cv, &jobs_lock, INFINITE, 0);
+                if (game_battle_on()) InterlockedIncrement(&fight_wakeups);
+                else if (scene_nlate || scene_nnotes) { q = 5; break; }
+            } else SleepConditionVariableSRW(&jobs_cv, &jobs_lock, INFINITE, 0);
         }
+        if (q == 5) { ReleaseSRWLockExclusive(&jobs_lock); continue; }   /* (scene_catch_up first) */
         if (q == 4) {
             u32 program = scene_pop(part);
             ReleaseSRWLockExclusive(&jobs_lock);
@@ -4150,7 +4234,7 @@ static void enqueue_shader(Shader *s) {
         if (!(s->next_job = job_queue[0].head)) job_queue[0].tail = s;
         job_queue[0].head = s;
 #ifdef SCENE_WARM
-    } else if (q == 0 && s->dxbc_bytes && s->dxbc_bytes < 65536) {
+    } else if (q == 0 && s->dxbc_bytes && s->dxbc_bytes < 65536 && !game_battle_on()) {
         /* before the first large one: effects' vertex programs take 0.5 s each where the driver has not met them, and
          * a stage's small ones behind a dozen of those left its background black for seconds */
         Shader **at = &job_queue[0].head;
@@ -4165,6 +4249,9 @@ static void enqueue_shader(Shader *s) {
     }
     ReleaseSRWLockExclusive(&jobs_lock);
     WakeAllConditionVariable(&jobs_cv);   /* (all: the one woken may be the first, which leaves compiles) */
+#ifdef SCENE_WARM
+    if (scene_open_done > 0 && !game_battle_on()) WakeAllConditionVariable(&scene_cv);
+#endif
 }
 
 /* A draw waits for its programs (wait_cached_shader, below): while it does, its program goes to
@@ -4512,9 +4599,10 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
     if (made) {   /* the prewarm made it: ready now */
         char used[1200];
         cache_path(s, used, sizeof used);
-        cache_touch(used);   /* (played again: the next start's prewarm keeps it) */
 #ifdef SCENE_WARM
-        used_note(used);     /* (made ahead from the scene index: not in the list yet) */
+        scene_took(used);    /* (made ahead from the scene index: not in the used list yet) */
+#else
+        cache_touch(used);   /* (played again: the next start's prewarm keeps it) */
 #endif
         s->obj = made;
         free(s->hlsl);
@@ -4528,7 +4616,7 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
     s->cached = !prewarm_failed && cache_find(s, path, sizeof path);
     s->asked_ms = GetTickCount64();
 #ifdef SCENE_WARM
-    const PackEntry *packed = s->cached ? pack_find(path) : NULL;
+    const PackEntry *packed = s->cached && scene_open_done > 0 && !game_battle_on() ? pack_find(path) : NULL;
     s->dxbc_bytes = packed ? packed->size : 0;
     InterlockedIncrement(&scene_missed);
 #endif
@@ -7439,6 +7527,7 @@ static void draw_instances(const u32 *regs, const CbBinding cb[STAGES][18], int 
 void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     u32 left = gfx_draw_run;
     gfx_draw_run = 1;   /* (taken) */
+    diag_role(DIAG_DRAW);
     merge68_report();
     run68_later = 0;
     do {
@@ -9106,7 +9195,15 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     const u64 cost_request=rt_now_ns();
     static u64 cost_prev_busy, cost_prev_waits;
 #endif
+#ifdef PS5_FRAME_GEN
+    __atomic_store_n(&real_waiter, 1, __ATOMIC_RELEASE);   /* (ends the draw thread's wait for the interpolation: ps5/fg/miss.h) */
+    int entered = enter();
+    __atomic_store_n(&real_waiter, 0, __ATOMIC_RELEASE);
+    if (!entered) return;
+#else
     if (!enter()) return;
+#endif
+    diag_role(DIAG_PRESENT);
     { void gpu_lat_shown_note(u64 g); gpu_lat_shown_note(guest); }   /* (SSBU_LAT_TRACE: the picture's logic frame, gpu.c) */
     last_present_guest = guest;
     presented_once = 1;
@@ -9573,9 +9670,13 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
 #ifdef SSBU_TEST_COST
     const u64 cost_submit=rt_now_ns();
 #endif
+#ifdef PS5_FRAME_GEN
+    const u64 pace_begun = rt_now_ns();
+#endif
     hr = IDXGISwapChain1_Present(swapchain, sync, display_present_flags());   /* (blocks while the GPU is frames behind) */
     HRESULT present_result = hr;
 #ifdef PS5_FRAME_GEN
+    pace_presented(0, pace_begun, rt_now_ns());
     lm_return(present_result);
 #endif
 #ifdef _WIN32
@@ -9677,7 +9778,10 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     /* Omit this present itself from the next interval's longest owner. */
     cost_held_by=NULL;
 #endif
+    const unsigned long long diag_at = gfx_stat_presented;
     leave();
+    diag_frame(diag_at);
+    (void)diag_at;
 }
 
 /* (gpu_backend.c's gfx_present_again, while the game waits for its software keyboard) the last frame shown
