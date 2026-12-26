@@ -41,6 +41,31 @@ static U64 wd_now(void) {
     return GetTickCount64();
 }
 
+#ifdef __ORBIS__
+extern HANDLE gpu_thread_handle;   /* (gpu_queue.c) */
+extern int rt_bt_host_lines;       /* (host.c) */
+void rt_backtrace_thread_lines(HANDLE thread, int max_frames, void (*line)(const char *text));
+int ps4_watchdog_setprio(void *thread, int prio) __asm__("scePthreadSetprio");
+void *ps4_watchdog_self(void) __asm__("scePthreadSelf");
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_MEMLOCK)   /* memlock diagnostic */
+#include <pthread.h>
+/* memlock diagnostic: a look at guest_memory.c's lock, taken without it (the same struct is there) */
+typedef struct RtMemlockState {
+    pthread_t owner_pt;          /* the holder; 0 when free (or between two of its stores) */
+    unsigned long owner_tid;     /* its host thread id, as GetCurrentThreadId's (the last holder's when free) */
+    int held, site;
+    unsigned long long acquisitions;      /* so far: the same number twice while held is the same hold */
+    unsigned long long reentries;         /* times a thread asked for the lock while holding it */
+    unsigned long long reenter_address;   /* the first time's: the address that faulted (for another site: its range's start) */
+    unsigned long reenter_tid;
+    int reenter_held_site, reenter_site;
+} RtMemlockState;
+void rt_ps4_memlock_state(RtMemlockState *state);
+const char *rt_ps4_memlock_site_name(int site);
+void rt_backtrace_pthread_lines(pthread_t thread, int max_frames, void (*line)(const char *text));   /* (host.c) */
+#endif
+
 static volatile U64 last_present;
 /* (0.6.2) What the game's thread is waiting in, as a hook of the runtime names it (watchdog_note): in the report */
 static const char *volatile main_note;
@@ -54,6 +79,62 @@ static FILE *report;
 
 static void to_report(const char *text) { if (report) fputs(text, report); }
 
+#if defined(SSBU_PS5) && !defined(PS5_NO_MEMLOCK)   /* memlock diagnostic: guest_memory.c's own lock (page faults, VirtualAlloc, the write watch) */
+static RtMemlockState memlock_now;
+static int memlock_stuck, memlock_lines;
+
+/* Looked at twice, 100 ms apart, never taken: held by the same acquisition both times is stuck. */
+static void report_memlock(void) {
+    RtMemlockState before, *now = &memlock_now;
+    rt_ps4_memlock_state(&before);
+    Sleep(100);
+    rt_ps4_memlock_state(now);
+    unsigned long long taken = now->acquisitions - before.acquisitions;
+    memlock_stuck = before.held && now->held && !taken;
+    if (memlock_stuck && now->owner_pt) {
+        DWORD kernel = kernel_lock_owner();
+        fprintf(report, "  guest memory: held by thread %lu%s in %s (acquisition #%llu, not released in 100 ms)\n", now->owner_tid,
+                gpu_thread_handle && now->owner_tid == (unsigned long)GetThreadId(gpu_thread_handle) ? " (the GPU thread)" : "",
+                rt_ps4_memlock_site_name(now->site), now->acquisitions);
+        if (!kernel) fprintf(report, "    (the kernel's lock is free)\n");
+        else if (kernel == now->owner_tid) fprintf(report, "    (the same thread holds the kernel's lock)\n");
+        else fprintf(report, "    (not the kernel's lock holder, thread %lu)\n", (unsigned long)kernel);
+    } else if (memlock_stuck) {   /* (stopped between taking the lock and noting so, or between the two stores of its release) */
+        fprintf(report, "  guest memory: held, no owner noted; last noted: thread %lu in %s (acquisition #%llu)\n", now->owner_tid,
+                rt_ps4_memlock_site_name(now->site), now->acquisitions);
+    } else if (taken) {
+        fprintf(report, "  guest memory: in use, not stuck (%llu acquisitions in 100 ms)\n", taken);
+    } else fprintf(report, "  guest memory: free (%llu acquisitions so far)\n", now->acquisitions);
+    if (now->reentries)
+        fprintf(report, "  guest memory: SELF-DEADLOCK: thread %lu, holding it in %s, asked for it again in %s (address %#llx; %llu time(s))\n",
+                now->reenter_tid, rt_ps4_memlock_site_name(now->reenter_held_site), rt_ps4_memlock_site_name(now->reenter_site),
+                now->reenter_address, now->reentries);
+}
+
+static void memlock_line(const char *text) { memlock_lines++; to_report(text); }
+
+/* The holder's host stack, the way the kernel's lock holder's is taken: the thread is interrupted and
+ * walks its own frames, waited for 250 ms at most. Only of a stuck lock: a holder merely passing
+ * through is not interrupted while it has the lock. */
+static void report_memlock_stack(void) {
+    if (!memlock_stuck || !memlock_now.owner_pt) return;
+    fprintf(report, "\nThe guest memory lock's holder (host thread %lu), innermost first:\n", memlock_now.owner_tid);
+    memlock_lines = 0;
+    rt_bt_host_lines = 1;
+    rt_backtrace_pthread_lines(memlock_now.owner_pt, 40, memlock_line);
+    rt_bt_host_lines = 0;
+    if (!memlock_lines) fprintf(report, "      (no answer within 250 ms: ended, not getting to run, or its signals held back)\n");
+}
+
+/* The kernel's lock holder's stack (kernel.c, kernel_thread_stacks) with its host frames too; the
+ * guest threads' after it as before. */
+static void to_report_threads(const char *text) {
+    if (strstr(text, "the kernel's lock holder (host thread ")) rt_bt_host_lines = 1;
+    else if (!strncmp(text, "  guest thread ", 15)) rt_bt_host_lines = 0;
+    to_report(text);
+}
+#endif
+
 static void write_report(U64 since, int first) {
     char path[MAX_PATH], text[300];
     rt_report_path(path, sizeof path, "freeze", "txt");
@@ -66,16 +147,36 @@ static void write_report(U64 since, int first) {
             (unsigned long)gfx_last_enter_thread());
     if (q) fprintf(report, "  present queue: held by thread %lu for %.1f s\n", (unsigned long)q, (GetTickCount64() - held_at) / 1000.0);
     else fprintf(report, "  present queue: free\n");
-    fprintf(report, "  kernel: %s%lu\n  GPU channel: %s%lu\n\n", kernel_lock_owner() ? "held by thread " : "free ", (unsigned long)kernel_lock_owner(),
+    fprintf(report, "  kernel: %s%lu\n  GPU channel: %s%lu\n", kernel_lock_owner() ? "held by thread " : "free ", (unsigned long)kernel_lock_owner(),
             nv_lock_owner() ? "held by thread " : "free ", (unsigned long)nv_lock_owner());
+#if defined(SSBU_PS5) && !defined(PS5_NO_MEMLOCK)   /* memlock diagnostic */
+    report_memlock();
+#endif
+    fprintf(report, "\n");
     {   const char *note = main_note; U64 at = main_note_at;
         if (note) fprintf(report, "The game's thread, as the runtime names it: %s (for %.1f s)\n\n", note, (wd_now() - at) / 1000.0);
     }
     gfx_report_compiles(to_report);
+#if defined(SSBU_PS5) && !defined(PS5_NO_MEMLOCK)   /* memlock diagnostic */
+    report_memlock_stack();
+#endif
+#ifdef __ORBIS__   /* (the renderer's own thread: what it is doing while no frame comes, host frames as ELF addresses) */
+    if (gpu_thread_handle) {
+        fprintf(report, "\nThe GPU thread (renderer), innermost first:\n");
+        rt_bt_host_lines = 1;
+        rt_backtrace_thread_lines(gpu_thread_handle, 40, to_report);
+        rt_bt_host_lines = 0;
+    }
+#endif
     fprintf(report, "\nGuest threads:\n");
     kernel_thread_states(to_report);
     fprintf(report, "\nEvery thread's stack (innermost first):\n");
+#if defined(SSBU_PS5) && !defined(PS5_NO_MEMLOCK)   /* memlock diagnostic */
+    profile_dump_threads(to_report_threads);
+    rt_bt_host_lines = 0;
+#else
     profile_dump_threads(to_report);
+#endif
     fclose(report);
     report = NULL;
     char dump[MAX_PATH];
@@ -92,6 +193,12 @@ static void write_report(U64 since, int first) {
 static DWORD WINAPI watchdog(void *unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"freeze watchdog");
+#ifdef __ORBIS__
+    /* above the game's threads (all 700): libkernel always runs a higher priority first, so threads
+     * spinning at 700 on every core still leave it its turn (v00.20 froze with no report at all).
+     * It sleeps between its looks. */
+    ps4_watchdog_setprio(ps4_watchdog_self(), 600);
+#endif
     FreezeSchedule s;   /* (freeze_schedule.h: SSBU_FREEZE_CONFIRM, the first report after 15 s; 0: after 5 s, as before) */
     freeze_schedule_init(&s, getenv("SSBU_FREEZE_CONFIRM"));
     if (!s.old) fprintf(stderr, "[watchdog] a freeze report after %.0f s with no frame (SSBU_FREEZE_CONFIRM; 0: after 5 s, as before)\n", s.at[0] / 1000.0);

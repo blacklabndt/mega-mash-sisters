@@ -1,0 +1,8 @@
+# Your own settings hold the places of your game and keys; the window's data holds copies of them
+/rebuild5.toml
+/gui/data/
+/work/
+/output/
+__pycache__/
+node_modules/
+*.new

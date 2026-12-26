@@ -235,6 +235,8 @@ typedef struct Ctx {
     int texel_bufs;               /* buffers only read as Buffer<uint>, indexed by word (glslang) */
     int exit_flag;                /* (glslang, in the dispatch loop) an exit leaves the loop and returns after it: emit_body */
     u32 tex_counter;              /* MSL: texture results' names (HLSL's count on across programs) */
+    u32 grad63;                   /* the sample being written takes the gradients gx63_/gy63_<this> (SHADER63A) */
+    int cc63;                     /* cc63_wanted (SHADER63B) */
 } Ctx;
 
 static void line(Ctx *c, const char *fmt, ...) {
@@ -421,8 +423,12 @@ static const char *coord_of(u32 type, const char *x, const char *y, const char *
 static const char *sample(Ctx *c, u32 k, u32 type, const char *coord, int lod_mode, const char *lod, const char *dref,
                           const char *offset) {
     const char *t = tmp("tex%u", k), *s = tmp("smp%u", k);
-    if ((lod_mode == 0 || lod_mode == 2) && !gradients(c)) lod_mode = 1;
     const char *off = offset ? tmp(", %s", offset) : "";
+    if (c->grad63 && !dref && (lod_mode == 0 || lod_mode == 2)) {   /* SHADER63A (a bias of b levels: gradients 2^b as long) */
+        if (lod_mode == 0) return tmp("%s.SampleGrad(%s, %s, gx63_%x, gy63_%x%s)", t, s, coord, c->grad63, c->grad63, off);
+        return tmp("%s.SampleGrad(%s, %s, gx63_%x * exp2(%s), gy63_%x * exp2(%s)%s)", t, s, coord, c->grad63, lod, c->grad63, lod, off);
+    }
+    if ((lod_mode == 0 || lod_mode == 2) && !gradients(c)) lod_mode = 1;
     /* MSL: the sampler's LOD bias, where Metal's has none (before macOS 26): lodb_, added to
      * every LOD a sample takes - level 0's and compares' too, as Direct3D, Vulkan and Metal's
      * own lodBias add it (a compare's LOD is HLSL's: implicit, or 0) */
@@ -901,6 +907,38 @@ static void emit_xmad(Ctx *c, const Insn *in) {
     set_u(c, d, sum);
 }
 
+/* SHADER63B: FSET and ISCADD set the condition code when told to (.CC); done in the programs that read the code. */
+static int cc63_write(const Insn *in) {
+#ifndef PS5_NO_SHADER63B
+    switch (in->op) {
+    case OP_FSET_reg: case OP_FSET_cbuf: case OP_FSET_imm: case OP_ISCADD_reg: case OP_ISCADD_cbuf: case OP_ISCADD_imm: return BITS(in->w, 47, 1);
+    }
+#endif
+    (void)in;
+    return 0;
+}
+static int cc63_wanted(const Ctx *c) {
+    int reads = 0, writes = 0;
+    for (u32 i = 0; i < c->n; i++) {
+        const Insn *in = &c->ins[i];
+        u64 w = in->w;
+        u32 test = 15;
+        if (BITS(w, 16, 4) == 15) continue;
+        writes |= cc63_write(in);
+        switch (in->op) {
+        case OP_BRA: case OP_SYNC: case OP_BRK: case OP_EXIT: case OP_KIL: test = BITS(w, 0, 5); break;
+        case OP_CSET: case OP_CSETP: test = BITS(w, 8, 5); break;
+        case OP_IADD_reg: case OP_IADD_cbuf: case OP_IADD_imm: reads |= BITS(w, 43, 1); break;
+        case OP_IADD32I: reads |= BITS(w, 53, 1); break;
+        case OP_XMAD_reg: case OP_XMAD_imm: reads |= BITS(w, 38, 1); break;
+        case OP_XMAD_rc: case OP_XMAD_cr: reads |= BITS(w, 54, 1); break;
+        }
+        /* (the tests flow_true does not answer without the code) */
+        if ((test >= 1 && test <= 6) || (test >= 9 && test <= 14) || test == 17 || test == 19 || test == 20 || test == 22 || test >= 30) reads = 1;
+    }
+    return reads && writes;
+}
+
 static void emit_insn(Ctx *c, const Insn *in) {
     u64 w = in->w;
     int form = form_of(in->op);
@@ -979,7 +1017,13 @@ static void emit_insn(Ctx *c, const Insn *in) {
     case OP_FSET_reg: case OP_FSET_cbuf: case OP_FSET_imm: {
         const char *a = absneg(F(c, ra), BITS(w, 54, 1), BITS(w, 43, 1)), *b = absneg(b_f(c, w, form), BITS(w, 44, 1), BITS(w, 53, 1));
         const char *r = combine(BITS(w, 45, 2), fcompare(BITS(w, 48, 4), a, b), PRED(c, BITS(w, 39, 3), BITS(w, 42, 1)));
-        set_u(c, d, tmp("(%s ? %s : 0u)", r, BITS(w, 52, 1) ? "0x3F800000u" : "0xFFFFFFFFu"));
+        const char *v = tmp("(%s ? %s : 0u)", r, BITS(w, 52, 1) ? "0x3F800000u" : "0xFFFFFFFFu");
+        if (c->cc63 && cc63_write(in)) {   /* SHADER63B: zero and sign of the result; no carry */
+            c->uses_cc = 1;
+            line(c, "{ uint v_ = %s; cc_c = 0u; cc_z = v_ == 0u; cc_s = (int)v_ < 0;", v);
+            set_u(c, d, "v_");
+            line(c, "}");
+        } else set_u(c, d, v);
         break;
     }
     case OP_CSET: case OP_CSETP: {   /* a condition code test, combined with a predicate */
@@ -1119,6 +1163,13 @@ static void emit_insn(Ctx *c, const Insn *in) {
         else {
             if (neg_a) a = tmp("(0u - %s)", a);
             if (neg_b) b = tmp("(0u - %s)", b);
+        }
+        if (c->cc63 && cc63_write(in)) {   /* SHADER63B: with the sum's carry, as IADD's */
+            c->uses_cc = 1;
+            line(c, "{ uint a_ = %s << %uu, t_ = a_ + %s; cc_c = t_ < a_ ? 1u : 0u; cc_z = t_ == 0u; cc_s = (int)t_ < 0;", a, scale, b);
+            set_u(c, d, "t_");
+            line(c, "}");
+            break;
         }
         set_u(c, d, tmp("((%s << %uu) + %s)", a, scale, b));
         break;
@@ -1480,14 +1531,14 @@ static int is_branchy(u32 op) {
 
 /* Decode up to the end of the program: the 'BRA to self' padding, or an unconditional EXIT
  * that no branch target lies beyond. */
-static void decode_program(Ctx *c, const u8 *prog, u32 size) {
+static int decode_program(Ctx *c, const u8 *prog, u32 size) {
     u32 est = size > 0x50 ? ((size - 0x50 + 31) / 32) * 3 : 16;
     u32 cap = est < 64 ? 64 : est > 16384 ? 16384 : est, furthest = 0;
     c->ins = malloc(sizeof *c->ins * cap);
     for (u32 a = 0x50; a + 8 <= size; a += 8) {
         if (((a - 0x50) / 8) % 4 == 0) continue;   /* scheduling control word */
         u64 w = *(const u64 *)(prog + a);
-        if (w == 0xE2400FFFFF87000Full) break;
+        if (w == 0xE2400FFFFF87000Full) return 1;
         if (c->n == cap) c->ins = realloc(c->ins, sizeof *c->ins * (cap *= 2));
         Insn in = {a, w, decode(w)};
         c->ins[c->n++] = in;
@@ -1496,8 +1547,9 @@ static void decode_program(Ctx *c, const u8 *prog, u32 size) {
             if (t > furthest) furthest = t;
         }
         if (in.op == OP_BRX) furthest = size;
-        if (in.op == OP_EXIT && BITS(w, 16, 4) == 7 && BITS(w, 0, 5) == 15 && a >= furthest) break;
+        if (in.op == OP_EXIT && BITS(w, 16, 4) == 7 && BITS(w, 0, 5) == 15 && a >= furthest) return 1;
     }
+    return 0;
 }
 
 static void emit_guarded(Ctx *c, const Insn *in) {
@@ -1700,8 +1752,352 @@ static void resolve_stacks(Ctx *c, const u8 *ssy_target, const u8 *pbk_target) {
     free(k.work);
 }
 
+/* ---- SHADER63A, SHADER63C: gradients in programs with branches ------------------------------------------
+ * A program with branches is a switch in a loop (emit_body), and HLSL has no gradients in a loop. Here the blocks
+ * that every path through the program passes, once each, stand outside: common block, loop over the blocks between
+ * it and the next one, next common block, ... Each pixel still runs the same blocks in the same order.
+ * PS5_NO_SHADER63A: samples as before; PS5_NO_SHADER63C: level queries (TMML) as before. Every build that shares
+ * cache files (the renderer, tools/shaderaot.c) has to be made with the same ones. */
+#ifdef PS5_NO_SHADER63A
+#define SHADER63_SAMPLES 0
+#else
+#define SHADER63_SAMPLES 1
+#endif
+#ifdef PS5_NO_SHADER63C
+#define SHADER63_LEVELS 0
+#else
+#define SHADER63_LEVELS 1
+#endif
+typedef struct Plan63 {
+    u32 nb, nt;
+    u32 *first;            /* a block's first instruction; [nb]: the end */
+    u8 *ssy, *pbk;         /* the block is an SSY's or a PBK's target */
+    u8 *reach;             /* [nb * nb]: a path of one step or more leads from the row to the column */
+    u32 *common;           /* the common blocks, in order */
+    int *region;           /* per block: the common block (its place in that list) whose loop it is in; -1 a common block, -2 never run */
+    u8 *how;               /* per instruction: 1 gradients here, 2 taken after the region's common block, 3 taken just before its guard */
+} Plan63;
+typedef struct State63 { u16 b, ns, np, s[16], p[16]; } State63;
+
+static void plan63_free(Plan63 *p) {
+    free(p->first); free(p->ssy); free(p->pbk); free(p->reach); free(p->common); free(p->region); free(p->how);
+    memset(p, 0, sizeof *p);
+}
+
+/* The coordinates an implicit-level sample takes gradients of (an array's layer is none): how many, and their registers. */
+static u32 implicit63(const Insn *in, u32 r[3]) {
+    u64 w = in->w;
+    u32 a = BITS(w, 8, 8), b = BITS(w, 20, 8), n = 0;
+    if (BITS(w, 16, 4) == 15) return 0;
+    if (in->op == OP_TEXS) {
+        switch (BITS(w, 53, 4)) {
+        case 1: r[0] = a; r[1] = b; return 2;
+        case 7: r[0] = a + 1; r[1] = b; return 2;
+        case 10: case 12: r[0] = a; r[1] = a + 1; r[2] = b; return 3;
+        }
+        return 0;
+    }
+    if (in->op != OP_TEX) return 0;
+    u32 type = BITS(w, 28, 3), blod = BITS(w, 55, 3);
+    if (BITS(w, 50, 1) || blod == 1 || blod == 3 || blod == 7) return 0;
+    if (type == TEX_ARRAY_1D || type == TEX_ARRAY_2D || type == TEX_ARRAY_CUBE) a++;
+    n = type == TEX_1D || type == TEX_ARRAY_1D ? 1 : type == TEX_2D || type == TEX_ARRAY_2D ? 2 : 3;
+    for (u32 i = 0; i < n; i++) r[i] = a + i;
+    return n;
+}
+
+static void gradients63(Ctx *c, const Insn *in) {
+    u32 r[3], n = implicit63(in, r);
+    const char *v = n == 1 ? F(c, r[0]) : n == 2 ? tmp("float2(%s, %s)", F(c, r[0]), F(c, r[1])) : tmp("float3(%s, %s, %s)", F(c, r[0]), F(c, r[1]), F(c, r[2]));
+    line(c, "float%u gx63_%x = ddx(%s), gy63_%x = ddy(%s);", n, in->addr, v, in->addr, v);
+}
+
+/* Which registers does each instruction write? As its own text says. */
+static void writes63(const Ctx *of, u32 (*def)[8]) {
+    ShaderInfo info = *of->info;
+    u32 counter = tex_counter;
+    for (u32 i = 0; i < of->n; i++) {
+        Ctx t = *of;
+        t.info = &info;
+        t.body = (Str){0};
+        t.dispatch = 1;
+        t.indent = 1;   /* (a statement follows a space: shader63_changes comes here with none set) */
+        if (is_branchy(of->ins[i].op) || of->ins[i].op == OP_EXIT) continue;
+        emit_guarded(&t, &of->ins[i]);
+        for (const char *s = t.body.s; s && (s = strchr(s, 'r')); s++) {
+            char *e;
+            if (s != t.body.s && s[-1] != ' ') continue;
+            if (s[1] < '0' || s[1] > '9') continue;
+            u32 r = (u32)strtoul(s + 1, &e, 10);
+            if (r < 256 && !strncmp(e, " = ", 3)) def[i][r >> 5] |= 1u << (r & 31);
+        }
+        free(t.body.s);
+    }
+    tex_counter = counter;
+}
+
+/* The steps from block to block, following the SSY and PBK stacks exactly. 0: not known (too many ways, a stack run empty, ...). */
+static int steps63(Ctx *c, Plan63 *p, u8 *succ, u8 *ends) {
+    enum { MOST = 8192 };
+    State63 *q = malloc(MOST * sizeof *q);
+    u32 n = 1, ok = 1;
+    if (!q) return 0;
+    memset(q, 0, sizeof *q);
+    u32 *block = calloc(c->n + 1, sizeof *block);
+    for (u32 b = 0; b < p->nb; b++) for (u32 i = p->first[b]; i < p->first[b + 1]; i++) block[i] = b;
+    for (u32 k = 0; k < n && ok; k++) {
+        State63 s = q[k];
+        u32 from = s.b, done = 0;
+        if (p->ssy[from] && s.ns && s.s[s.ns - 1] == from) s.s[--s.ns] = 0;
+        if (p->pbk[from] && s.np && s.p[s.np - 1] == from) s.p[--s.np] = 0;
+        State63 out[2];
+        u32 nout = 0;
+        for (u32 i = p->first[from]; i < p->first[from + 1] && !done && ok; i++) {
+            const Insn *in = &c->ins[i];
+            if (BITS(in->w, 16, 4) == 15) continue;
+            const char *cond;
+            int t = -1, always = BITS(in->w, 16, 4) == PT;
+            switch (in->op) {
+            case OP_SSY: case OP_PBK:
+                t = find(c, branch_target(in));
+                if (t < 0 || (in->op == OP_SSY ? s.ns : s.np) == 16) { ok = 0; break; }
+                if (in->op == OP_SSY) s.s[s.ns++] = (u16)block[t]; else s.p[s.np++] = (u16)block[t];
+                break;
+            case OP_BRA: case OP_SYNC: case OP_BRK: {
+                if (!flow_true(c, in, &cond)) break;
+                always &= !strcmp(cond, "true");
+                State63 o = s;
+                if (in->op == OP_BRA) {
+                    if ((t = find(c, branch_target(in))) < 0) { ok = 0; break; }
+                    o.b = (u16)block[t];
+                } else if (in->op == OP_SYNC) {
+                    if (!o.ns) { ok = 0; break; }
+                    o.b = o.s[--o.ns]; o.s[o.ns] = 0;
+                } else {
+                    if (!o.np) { ok = 0; break; }
+                    o.b = o.p[--o.np]; o.p[o.np] = 0;
+                }
+                out[nout++] = o;
+                done = always;
+                break;
+            }
+            case OP_EXIT:
+                if (flow_true(c, in, &cond) && always && !strcmp(cond, "true")) { ends[from] = 1; done = 1; }
+                break;
+            case OP_BRX: ok = 0; break;
+            }
+        }
+        if (!done && ok) {
+            if (from + 1 == p->nb) ends[from] = 1;
+            else { s.b = (u16)(from + 1); out[nout++] = s; }
+        }
+        for (u32 o = 0; o < nout && ok; o++) {
+            succ[from * p->nb + out[o].b] = 1;
+            u32 j = 0;
+            while (j < n && memcmp(&q[j], &out[o], sizeof *q)) j++;
+            if (j < n) continue;
+            if (n == MOST) ok = 0; else q[n++] = out[o];
+        }
+    }
+    free(block);
+    free(q);
+    return (int)ok;
+}
+
+/* Does the program have samples (or level queries) that gain from this, and how is it laid out then? (Not for glslang:
+ * its loops leave through a flag, see emit_body.) */
+static int plan63(Ctx *of, Plan63 *p) {
+    memset(p, 0, sizeof *p);
+    int branchy = 0, any = 0;
+    u32 r[3];
+    if (of->stage != SHADER_PIXEL || of->msl || of->texel_bufs) return 0;
+    for (u32 i = 0; i < of->n; i++) {
+        branchy |= is_branchy(of->ins[i].op);
+        any |= (SHADER63_SAMPLES && implicit63(&of->ins[i], r)) || (SHADER63_LEVELS && of->ins[i].op == OP_TMML);
+    }
+    if (!branchy || !any) return 0;
+    Ctx copy = *of, *c = &copy;   /* (what looking at the program notes down is not kept) */
+    ShaderInfo info = *of->info;
+    copy.info = &info;
+    u8 *lead = calloc(c->n + 1, 1);
+    u32 gained = 0;
+    lead[0] = 1;
+    for (u32 i = 0; i < c->n; i++) {   /* (emit_body's blocks) */
+        const Insn *in = &c->ins[i];
+        if (in->op == OP_BRA || in->op == OP_SSY || in->op == OP_PBK) { int t = find(c, branch_target(in)); if (t >= 0) lead[t] = 1; }
+        if ((in->op == OP_BRA || in->op == OP_BRX || in->op == OP_SYNC || in->op == OP_BRK || in->op == OP_EXIT) && i + 1 < c->n) lead[i + 1] = 1;
+    }
+    for (u32 i = 0; i < c->n; i++) p->nb += lead[i];
+    u32 nb = p->nb;
+    if (nb > 1500) { free(lead); return 0; }
+    p->first = calloc(nb + 1, sizeof *p->first);
+    p->ssy = calloc(nb, 1); p->pbk = calloc(nb, 1);
+    p->reach = calloc(nb, nb);
+    p->common = calloc(nb, sizeof *p->common);
+    p->region = calloc(nb, sizeof *p->region);
+    p->how = calloc(c->n, 1);
+    for (u32 i = 0, b = 0; i < c->n; i++) if (lead[i]) p->first[b++] = i;
+    p->first[nb] = c->n;
+    for (u32 i = 0; i < c->n; i++) {
+        const Insn *in = &c->ins[i];
+        int t = in->op == OP_SSY || in->op == OP_PBK ? find(c, branch_target(in)) : -1;
+        for (u32 b = 0; t >= 0 && b < nb; b++) if (p->first[b] == (u32)t) (in->op == OP_SSY ? p->ssy : p->pbk)[b] = 1;
+    }
+    free(lead);
+    u8 *succ = calloc(nb, nb), *ends = calloc(nb, 1), *seen = malloc(nb);
+    u32 *stack = malloc(nb * sizeof *stack), (*def)[8] = calloc(c->n, sizeof *def);
+    if (!steps63(c, p, succ, ends)) goto out;
+    for (u32 a = 0; a < nb; a++) {   /* reach */
+        u32 n = 0;
+        stack[n++] = a;
+        while (n) {
+            u32 x = stack[--n];
+            for (u32 y = 0; y < nb; y++) if (succ[x * nb + y] && !p->reach[a * nb + y]) { p->reach[a * nb + y] = 1; stack[n++] = y; }
+        }
+    }
+#define REACH63(a, b) p->reach[(a) * nb + (b)]
+    if (REACH63(0, 0)) goto out;
+    for (u32 b = 0; b < nb; b++) {   /* common: without it no end is reached, and it does not come again */
+        if ((b && !REACH63(0, b)) || REACH63(b, b)) continue;
+        int common = 1;
+        if (b) {
+            memset(seen, 0, nb);
+            u32 n = 0;
+            stack[n++] = 0; seen[0] = 1;
+            while (n && common) {
+                u32 x = stack[--n];
+                if (ends[x]) common = 0;
+                for (u32 y = 0; y < nb; y++) if (succ[x * nb + y] && !seen[y] && y != b) { seen[y] = 1; stack[n++] = y; }
+            }
+        }
+        if (!common) continue;
+        u32 at = p->nt++;
+        for (; at && REACH63(b, p->common[at - 1]); at--) p->common[at] = p->common[at - 1];
+        p->common[at] = b;
+    }
+    for (u32 b = 0; b < nb; b++) {
+        p->region[b] = -2;
+        if (b && !REACH63(0, b)) continue;
+        for (u32 t = 0; t < p->nt; t++) if (p->common[t] == b) p->region[b] = -1;
+        for (u32 t = 0; t < p->nt && p->region[b] == -2; t++)
+            if (REACH63(p->common[t], b) && (t + 1 == p->nt || (REACH63(b, p->common[t + 1]) && !REACH63(p->common[t + 1], b)))) p->region[b] = (int)t;
+        if (p->region[b] == -2) goto out;   /* (a loop without an end) */
+    }
+    writes63(c, def);
+    for (u32 b = 0; b < nb; b++) {
+        if (p->region[b] == -2) continue;
+        for (u32 i = p->first[b]; i < p->first[b + 1]; i++) {
+            const Insn *in = &c->ins[i];
+            if (in->op == OP_TMML) { if (SHADER63_LEVELS && p->region[b] == -1) { p->how[i] = 1; gained++; } continue; }
+            u32 n = SHADER63_SAMPLES ? implicit63(in, r) : 0;
+            if (!n) continue;
+            if (p->region[b] == -1) { p->how[i] = BITS(in->w, 16, 4) == PT ? 1 : 3; gained++; continue; }
+            int same = 1;   /* are its coordinates still what they were after the common block? */
+            for (u32 x = 0; x < nb && same; x++) {
+                if (p->region[x] != p->region[b] || (x != b && !REACH63(x, b))) continue;
+                u32 end = x == b && !REACH63(b, b) ? i : p->first[x + 1];
+                for (u32 j = p->first[x]; j < end && same; j++)
+                    for (u32 k = 0; k < n; k++) if (r[k] < RZ && (def[j][r[k] >> 5] >> (r[k] & 31) & 1)) same = 0;
+            }
+            if (same) { p->how[i] = 2; gained++; }
+        }
+    }
+#undef REACH63
+out:
+    free(succ); free(ends); free(seen); free(stack); free(def);
+    if (!gained) plan63_free(p);
+    return gained != 0;
+}
+
+/* One block's text; returns whether it ended itself. */
+static int block63(Ctx *c, const Plan63 *p, u32 b, int common) {
+    int ended = 0;
+    u32 at = c->ins[p->first[b]].addr;
+    if (p->ssy[b] && !c->stack_to) line(c, "if (ssp_ > 0u && ssy_[(ssp_ - 1u) & 15u] == 0x%xu) ssp_ = ssp_ - 1u;", at);
+    if (p->pbk[b] && !c->stack_to) line(c, "if (psp_ > 0u && pbk_[(psp_ - 1u) & 15u] == 0x%xu) psp_ = psp_ - 1u;", at);
+    for (u32 i = p->first[b]; i < p->first[b + 1] && !ended; i++) {
+        const Insn *in = &c->ins[i];
+        if (is_branchy(in->op) || in->op == OP_EXIT) {
+            ended = emit_flow(c, in, i + 1 < c->n ? c->ins[i + 1].addr : 0);
+            if (common && ended && c->body.n > 8 && !strcmp(c->body.s + c->body.n - 8, " break;\n")) {   /* (not in a switch here) */
+                c->body.n -= 8;
+                put(&c->body, "\n");
+            }
+            continue;
+        }
+        if (p->how[i] == 3) gradients63(c, in);
+        c->dispatch = p->how[i] != 1;
+        c->grad63 = p->how[i] >= 2 ? in->addr : 0;
+        emit_guarded(c, in);
+        c->dispatch = 1;
+        c->grad63 = 0;
+    }
+    return ended;
+}
+
+static int body63(Ctx *c) {
+    Plan63 plan, *p = &plan;
+    if (!plan63(c, p)) return 0;
+    c->dispatch = 1;
+    c->leader = calloc(c->n + 1, 1);
+    u8 *ssy_target = calloc(c->n + 1, 1), *pbk_target = calloc(c->n + 1, 1);
+    for (u32 b = 0; b < p->nb; b++) {
+        c->leader[p->first[b]] = 1;
+        ssy_target[p->first[b]] = p->ssy[b];
+        pbk_target[p->first[b]] = p->pbk[b];
+    }
+    resolve_stacks(c, ssy_target, pbk_target);   /* (as emit_body) */
+    free(ssy_target);
+    free(pbk_target);
+    line(c, "uint pc_ = 0x%xu, npc_ = 0u;%s", c->ins[0].addr, c->stack_to ? "" : " uint ssy_[16], pbk_[16]; uint ssp_ = 0u, psp_ = 0u;");
+    for (u32 t = 0; t < p->nt; t++) {
+        u32 b = p->common[t], inner = 0;
+        u32 next = t + 1 < p->nt ? c->ins[p->first[p->common[t + 1]]].addr : 0;
+        line(c, "/* 0x%x: every pixel */", c->ins[p->first[b]].addr);
+        if (!block63(c, p, b, 1)) line(c, "npc_ = 0x%xu;", b + 1 < p->nb ? c->ins[p->first[b + 1]].addr : 0xFFFFFFFFu);
+        line(c, "pc_ = npc_;");
+        for (u32 x = 0; x < p->nb; x++) {
+            if (p->region[x] != (int)t) continue;
+            inner++;
+            for (u32 i = p->first[x]; i < p->first[x + 1]; i++) if (p->how[i] == 2) gradients63(c, &c->ins[i]);
+        }
+        if (!inner) continue;
+        if (next) line(c, "[loop] for (uint guard%u_ = 0u; guard%u_ < 1000000u && pc_ != 0x%xu; guard%u_++) {", t, t, next, t);
+        else line(c, "[loop] for (uint guard%u_ = 0u; guard%u_ < 1000000u; guard%u_++) {", t, t, t);
+        c->indent++;
+        line(c, "npc_ = pc_;");
+        line(c, "switch (pc_) {");
+        for (u32 x = 0; x < p->nb; x++) {
+            if (p->region[x] != (int)t) continue;
+            line(c, "case 0x%xu: {", c->ins[p->first[x]].addr);
+            c->indent++;
+            if (!block63(c, p, x, 0)) {
+                if (x + 1 < p->nb) goto_pc(c, c->ins[p->first[x + 1]].addr);
+                else emit_exit(c);
+            }
+            c->indent--;
+            line(c, "}");
+        }
+        line(c, "default: {");
+        c->indent++;
+        emit_exit(c);
+        c->indent--;
+        line(c, "}");
+        line(c, "}");
+        line(c, "pc_ = npc_;");
+        c->indent--;
+        line(c, "}");
+    }
+    emit_exit(c);
+    free(c->stack_to);
+    c->stack_to = NULL;
+    plan63_free(p);
+    return 1;
+}
+
 static void emit_body(Ctx *c) {
     int branchy = 0, brx = 0;
+    if (body63(c)) return;
     for (u32 i = 0; i < c->n; i++) { branchy |= is_branchy(c->ins[i].op); brx |= c->ins[i].op == OP_BRX; }
     c->dispatch = branchy;
     if (!branchy) {
@@ -2545,6 +2941,7 @@ static char *translate(int lang, const u8 *program, u32 size, int stage, u32 vs_
     c->vs_outputs = vs_outputs;
     c->indent = 1;
     decode_program(c, program, size);
+    c->cc63 = cc63_wanted(c);
     emit_body(c);
     finish_info(c);
 
@@ -2638,6 +3035,46 @@ int shader_uses_pixels(const u8 *program, u32 size, int stage) {
 int shader_uses_stacks(const u8 *program, u32 size) {
     return (int)scan_program(program, size, 0, SCAN_STACKS);
 }
+
+/* What SHADER63 changes for the program: 1 samples, 2 level queries, 4 the condition code (as built: with a fix
+ * left out its bit stays 0). Such programs get cache files of their own (gpu_shader_cache.h). */
+int shader63_changes(const u8 *program, u32 size, int stage) {
+    init_table();
+    Ctx c = {0};
+    ShaderInfo info = {0};
+    c.stage = stage;
+    c.prog = program;
+    c.info = &info;
+    c.lang = HLSL_DEFAULT;
+    c.vs_outputs = 0xFFFFFFFFu;
+    decode_program(&c, program, size);
+    int changes = 0;
+    Plan63 p;
+    if (plan63(&c, &p)) { changes |= SHADER63_SAMPLES | SHADER63_LEVELS << 1; plan63_free(&p); }
+    if (cc63_wanted(&c)) changes |= 4;
+    free(c.ins);
+    return changes;
+}
+
+/* Scanning containers can mistake an arbitrary header match for code. Only
+ * quarantine a capped, unterminated scan with invalid scheduler words too.
+ * A known-size program passed by the renderer need not include padding. */
+u32 shader_scan_size(const u8 *program, u32 max, int *invalid) {
+    init_table();
+    Ctx c = {0};
+    int terminated = decode_program(&c, program, max);
+    if (invalid) {
+        unsigned malformed = 0;
+        if (!terminated && max == 0x40000)
+            for (u32 a = 0x50; a < 0x50 + 8*32; a += 32)
+                malformed += program[a+7] >> 7; /* three 21-bit scheduling fields */
+        *invalid = malformed >= 2;
+    }
+    u32 end = c.n ? c.ins[c.n - 1].addr + 8 : 0x50;
+    free(c.ins);
+    return end;
+}
+
 
 u32 shader_size(const u8 *program, u32 max) {
     return scan_program(program, max, 0, SCAN_SIZE);

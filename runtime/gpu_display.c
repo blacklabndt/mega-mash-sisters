@@ -63,13 +63,19 @@ static struct {
     int loaded;
     char gpu[64];
     float render_scale;   /* 0: auto */
-    double speed;         /* SSBU_SPEED (test runs): 1 normal */
+    double speed;        /* SSBU_SPEED (test runs): 1 normal */
     int renderer;         /* RENDERER_* (renderer.h) */
     char aspect[16];      /* the picture shape: "16:9", "auto" or "W:H" (docs/ULTRAWIDE-CONTEXT.md) */
     int view;             /* VIEW_* (display.h) */
     int uw_online;        /* experimental_ultrawide_online: the picture shape kept in online matches (read at the start) */
     int timer;            /* TIMER_* (display.h): where a fight's timer is drawn */
-} cfg = {MODE_WINDOWED, 1280, 720, 3, 1, 1, 1, PACING_CLOCK, 0, "auto", 1.0f, 1.0, RENDERER_DEFAULT, "16:9", VIEW_HYBRID, 0, TIMER_RIGHT};
+    volatile int upscaler;          /* UPSCALE_* */
+    volatile float fsr_sharpness;   /* stops below FSR's strongest sharpening */
+#ifdef __ORBIS__   /* (a smaller picture is how the frame rate is raised there - FSR keeps it sharp; low_latency off: the port's own pacing) */
+} cfg = {MODE_WINDOWED, 1280, 720, 3, 1, 1, 0, PACING_CLOCK, 0, "auto", 1.0f, 1.0, RENDERER_DEFAULT, "16:9", VIEW_HYBRID, 0, TIMER_RIGHT, UPSCALE_FSR, 0.2f};
+#else
+} cfg = {MODE_WINDOWED, 1280, 720, 3, 1, 1, 1, PACING_CLOCK, 0, "auto", 1.0f, 1.0, RENDERER_DEFAULT, "16:9", VIEW_HYBRID, 0, TIMER_RIGHT, UPSCALE_BILINEAR, 0.2f};
+#endif
 
 static int cfg_runahead;   /* display.ini's runahead (display_runahead) */
 static int cfg_frame_rate = 60;   /* display.ini's frame_rate: 60, 120 or 240 (display_frame_rate) */
@@ -147,7 +153,11 @@ static const char DEFAULT_INI[] =
     "latency = 3\n"
     "; low_latency = 1: the game starts each frame later, as late as it can and still be ready for the next\n"
     ";   refresh, so it reads the controller later: up to most of a frame less input delay. 0: at the refresh.\n"
+#ifdef __ORBIS__
+    "low_latency = 0\n"
+#else
     "low_latency = 1\n"
+#endif
     "; hide_cursor = 1: hide the mouse pointer over the game after 2 seconds without moving it.\n"
     "hide_cursor = 1\n"
     "; overlay = 1: show the frame rate in the corner from the start (F1 shows or hides it while playing).\n"
@@ -175,6 +185,15 @@ static const char DEFAULT_INI[] =
     ";   monitor with window = borderless), at least 1. A bigger picture than the window is shrunk to fit.\n"
 #endif
     "render_scale = 1\n"
+    "; upscaler = fsr | bilinear: how a picture smaller than the window (render_scale below 1) is stretched\n"
+    ";   to it. fsr: AMD FidelityFX Super Resolution 1.0, edge-adaptive and then sharpened; bilinear: plain.\n"
+#ifdef __ORBIS__
+    "upscaler = fsr\n"
+#else
+    "upscaler = bilinear\n"
+#endif
+    "; fsr_sharpness = 0 to 2: FSR's sharpening, in stops below its strongest (0: the sharpest, 2: hardly any).\n"
+    "fsr_sharpness = 0.2\n"
     "\n"
     "; aspect = 16:9 | auto | 21:9 | 32:9 (or any width:height up to 32:9)\n"
     ";   The picture's shape. 16:9 is the game as it was made. A wider shape shows more at the sides\n"
@@ -279,6 +298,9 @@ static void parse_renderer(const char *v, const char *where) {
 #else
     if (r < 0) fprintf(stderr, "[display] %s: renderer is %s or vulkan, not '%s': %s it is\n", where, RENDERER_DEFAULT_NAME, v, RENDERER_DEFAULT_NAME);
 #endif
+#ifdef __ORBIS__   /* (Direct3D 11 through DXVK is the only renderer in the console build) */
+    r = RENDERER_DEFAULT;
+#endif
     cfg.renderer = r < 0 ? RENDERER_DEFAULT : r;
 }
 
@@ -289,6 +311,19 @@ static void parse_overlay_scale(const char *v) {
     double x = strtod(v, &end);
     if (end != v && x >= 0.25 && x <= 2) overlay_scale = (float)x;
     else fprintf(stderr, "[display] overlay_scale is a number from 0.25 to 2, not '%s': 1 it is\n", v);
+}
+
+static void parse_upscaler(const char *v) {
+    if (!_stricmp(v, "fsr") || !_stricmp(v, "fsr1")) cfg.upscaler = UPSCALE_FSR;
+    else if (!_stricmp(v, "bilinear")) cfg.upscaler = UPSCALE_BILINEAR;
+    else fprintf(stderr, "[display] upscaler is fsr or bilinear, not '%s'\n", v);
+}
+
+static void parse_fsr_sharpness(const char *v) {
+    char *end;
+    double x = strtod(v, &end);
+    if (end != v && x >= 0 && x <= 2) cfg.fsr_sharpness = (float)x;
+    else fprintf(stderr, "[display] fsr_sharpness is a number from 0 to 2, not '%s'\n", v);
 }
 
 static char *trim(char *s) {
@@ -344,7 +379,12 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
         else if (!_stricmp(key, "timer")) parse_timer(value, path);
         else if (!_stricmp(key, "volume")) {}   /* (the master volume: ipc_audio.c's audio_master_volume reads it) */
         else if (!_stricmp(key, "language")) {}   /* (the game's language: hle_env.c reads it) */
+#ifdef SSBU_PS5
+        else if (!_stricmp(key, "frame_generation") || !_stricmp(key, "native_aa")) {}   /* (ps5/fg/layer.h's lm_restore reads them; no use in the plain build) */
+#endif
         else if (!_stricmp(key, "experimental_ultrawide_online")) cfg.uw_online = atoi(value) != 0;
+        else if (!_stricmp(key, "upscaler")) parse_upscaler(value);
+        else if (!_stricmp(key, "fsr_sharpness")) parse_fsr_sharpness(value);
         else fprintf(stderr, "[display] %s: unknown setting '%s'\n", path, key);
     }
     if (f) fclose(f);
@@ -374,6 +414,8 @@ static BOOL CALLBACK load_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     if ((env = getenv("SSBU_TIMER")) && *env) parse_timer(env, "SSBU_TIMER");
     if (!speed_parse(env = getenv("SSBU_SPEED"), &cfg.speed))
         fprintf(stderr, "[display] SSBU_SPEED is a number of times 60 frames a second, up to %g (0: uncapped), not '%s': normal speed\n", SPEED_MAX, env);
+    if ((env = getenv("SSBU_UPSCALER")) && *env) parse_upscaler(env);
+    if ((env = getenv("SSBU_FSR_SHARPNESS")) && *env) parse_fsr_sharpness(env);
     if (cfg.width < 320) cfg.width = 320;
     if (cfg.height < 180) cfg.height = 180;
     if (cfg.latency < 1) cfg.latency = 1;
@@ -388,7 +430,14 @@ static void load(void) {
 }
 
 int display_latency(void) { load(); return cfg.latency; }
-int display_low_latency(void) { load(); return cfg.low_latency; }
+int display_low_latency(void) {
+    load();
+#ifdef SSBU_PS5   /* (the console's own pacing: a display.ini from elsewhere does not turn it on, only SSBU_LOW_LATENCY=1) */
+    const char *e = getenv("SSBU_LOW_LATENCY");
+    if (!e || !*e) return 0;
+#endif
+    return cfg.low_latency;
+}
 /* run-ahead's frames (display.ini; hle_rb_core.c reads it at each fight frame, SSBU_RUNAHEAD over it) */
 static volatile LONG saved_runahead = -1;
 int display_runahead(void) {
@@ -465,13 +514,13 @@ int display_shape_locked(void) {
     static int locked = -1;
     if (locked < 0) {
         load();
-#ifdef __APPLE__
-        locked = 1;   /* (Direct3D 11 and Vulkan draw wider pictures, on Windows and Linux; Metal not yet) */
+#if defined(__APPLE__) || defined(__ORBIS__)
+        locked = 1;   /* (Direct3D 11 and Vulkan draw wider pictures, on Windows and Linux; Metal not yet; a console's TV is 16:9) */
 #else
         locked = 0;
 #endif
         if (locked && _stricmp(cfg.aspect, "16:9"))
-            fprintf(stderr, "[display] picture shape 16:9 (aspect = %s set): not on macOS yet\n", cfg.aspect);
+            fprintf(stderr, "[display] picture shape 16:9 (aspect = %s set): not on this system\n", cfg.aspect);
     }
     return locked;
 }
@@ -556,6 +605,10 @@ void display_set_aspect(const char *text) {
 void display_set_view(int view) { load(); cfg.view = view; }   /* (at once: the views read it every frame) */
 int display_timer(void) { load(); return cfg.timer; }
 void display_set_timer(int timer) { load(); cfg.timer = timer; }   /* (at once: the HUD reads it every frame) */
+int display_upscaler(void) { load(); return cfg.upscaler; }
+float display_fsr_sharpness(void) { load(); return cfg.fsr_sharpness; }
+void display_set_upscaler(int upscaler) { load(); cfg.upscaler = upscaler; }
+void display_set_fsr_sharpness(float stops) { load(); cfg.fsr_sharpness = stops; }
 
 /* (the settings menu) the render scale it saved: shown from now on, the renderer's own counts
  * only at the next start */
@@ -586,6 +639,8 @@ void display_settings(DisplaySettings *out) {
     *out = (DisplaySettings){shown_mode >= 0 ? shown_mode : cfg.mode, cfg.width, cfg.height, cfg.latency, cfg.hide_cursor, cfg.overlay, cfg.pacing, "", render_scale_saved ? saved_render_scale : cfg.render_scale};
     snprintf(out->gpu, sizeof out->gpu, "%s", saved_gpu[0] ? saved_gpu : cfg.gpu);
     out->renderer = saved_renderer >= 0 ? saved_renderer : cfg.renderer;
+    out->upscaler = cfg.upscaler;
+    out->fsr_sharpness = cfg.fsr_sharpness;
 }
 
 void display_set_pacing(Pacing pacing) { load(); cfg.pacing = pacing; }
@@ -970,6 +1025,9 @@ void display_set_tearing(int supported) { tearing = supported; }
 
 unsigned display_present_flags(void) {
     load();
+#ifdef SSBU_PS5   /* (fixed 59.94 Hz output: never a present that tears) */
+    return 0;
+#endif
     /* (SSBU_SPEED too: a frame is shown at once, not held to the monitor's refresh rate) */
     return (cfg.pacing == PACING_VRR || cfg.speed != 1) && tearing ? 0x200u /* DXGI_PRESENT_ALLOW_TEARING */ : 0;
 }
@@ -984,6 +1042,9 @@ int display_present_sync(void) {   /* (only while `display` pacing is chosen and
                                      * frames occasionally do (page faults, asset I/O), so a slight unevenness became 33 and
                                      * 124 ms stutters where mailbox shows the newest frame at the next refresh instead -
                                      * owner's log, 2026-11-17: avg 17.45 ms, worst 107 ms off a 60 Hz frame) */
+#ifdef SSBU_PS5   /* (the refresh clock paces the console, and a present at the midpoint must not wait for a refresh) */
+    return 0;
+#endif
     load();
     /* (frame_rate 120/240: never a present that waits for the monitor - the game's refreshes would follow its rate, and
      * its logic with them; the clock paces the frames, mailbox / sync interval 0 shows the newest) */
@@ -991,7 +1052,13 @@ int display_present_sync(void) {   /* (only while `display` pacing is chosen and
     return cfg.pacing == PACING_DISPLAY && cfg.speed == 1 && vblank_failed_flag != 0;
 }
 
-int display_pacing_vrr(void) { load(); return cfg.pacing == PACING_VRR && cfg.speed == 1; }
+int display_pacing_vrr(void) {
+#ifdef SSBU_PS5
+    return 0;   /* (fixed 59.94 Hz output) */
+#endif
+    load();
+    return cfg.pacing == PACING_VRR && cfg.speed == 1;
+}
 /* (`display` pacing on a monitor whose rate 60 does not divide: the renderer presents without blocking, but only where that
  * is tear-free - mailbox. A card without mailbox gets FIFO there, as before, rather than immediate's tearing) */
 int display_present_odd_rate(void) { load(); return cfg.pacing == PACING_DISPLAY && cfg.speed == 1 && vblank_odd_rate != 0 && display_refresh_mult() == 1; }
@@ -1184,6 +1251,64 @@ void display_tick_stretch_reset(void) {   /* (a fight starts: nothing owed from 
 static volatile LONG tick_mult = 1;   /* (the refreshes per 60 Hz frame the last wait was for: display_tick_mult) */
 int display_tick_mult(void) { return (int)tick_mult; }
 
+/* The clock's n-th refresh, in performance-counter ticks from its start. The PS5's output runs at 60000/1001 Hz (and 120000/1001),
+ * not 60: a clock at 60 would drop a picture every 17 seconds. (n split up: no overflow at a counter of 1 GHz) */
+static long long clock_at(long long n, long long freq, long long rate) {
+#ifdef SSBU_PS5
+    long long per = rate * 1000;
+    return n / per * freq * 1001 + n % per * freq * 1001 / per;
+#else
+    return n * freq / rate;
+#endif
+}
+
+#ifdef PS5_FRAME_GEN
+#include "ps5/frame_gen.h"
+/* The wait for a refresh with frame generation: on the way there, the refresh signalled to the game up to a few ms early
+ * (lm_wake_offset) and, half a refresh before it, the generated picture shown (lm_peek). A picture not ready is asked for
+ * again every half millisecond rather than waited for with the renderer's lock held; not in the last 4.5 ms, which are
+ * the real picture's. The 0.925 ms after the midpoint is the old port's value, set on the
+ * console to centre the generated picture between the real ones. */
+static void wait_with_midpoint(long long real_due, long long freq, HANDLE timer) {
+    static int lead;
+    LARGE_INTEGER now;
+    int mid = lm_armed(), attempt = 0;
+    int next = mid ? (int)lm_wake_offset() : 0;
+    lead = next > lead + 250 ? lead + 250 : next < lead - 250 ? lead - 250 : next;   /* (moved slowly: the game's frame starts with it) */
+    int wake = lead > 0;
+    long long mid_due = real_due - freq * 1001 / 120000 + freq * 925 / 1000000;
+    long long wake_due = real_due - freq * lead / 1000000;
+    QueryPerformanceCounter(&now);
+    lm_set_target((long long)((double)(mid_due - now.QuadPart) * (1e9 / (double)freq)));
+    if (mid) mid_due -= freq * lm_probe_lead() / 1000000;
+    for (;;) {
+        long long due = mid ? mid_due : real_due;
+        if (wake && wake_due < due) due = wake_due;
+        QueryPerformanceCounter(&now);
+        long long left = due - now.QuadPart;
+        if (left <= 0) {
+            if (now.QuadPart >= real_due) return;
+            if (wake && now.QuadPart >= wake_due) { wake = 0; lm_signal_once(); }
+            if (mid && now.QuadPart >= mid_due) {
+                mid = 0;
+                if (now.QuadPart < real_due - freq / 240) {
+                    long long retry = now.QuadPart + freq / 2000;
+                    int final = attempt >= 6 || retry >= real_due - freq * 45 / 10000;
+                    if (lm_peek(final) && !final) { attempt++; mid = 1; mid_due = retry; }
+                }
+            }
+            continue;
+        }
+        long long us = left * 1000000 / freq;
+        if (us > 700 && timer) {
+            LARGE_INTEGER wait = {.QuadPart = -(us - 500) * 10};
+            if (SetWaitableTimer(timer, &wait, 0, NULL, NULL, FALSE)) { WaitForSingleObject(timer, 100); continue; }
+        }
+        YieldProcessor();
+    }
+}
+#endif
+
 void display_wait_tick(void) {
     static LARGE_INTEGER freq, base;
     static long long ticks;
@@ -1224,18 +1349,22 @@ void display_wait_tick(void) {
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    long long period = freq.QuadPart / rate;
+    long long period = clock_at(1, freq.QuadPart, rate);
     /* (late by two refreshes: skip, don't burst. With the renderer presenting in sync (display_present_sync) a present that
      * waited for the monitor is what made it late: the clock starts again from here at once, so it neither sends refreshes
      * back to back nor stays behind - rollback's time sync below, which moves the clock later, then still slows the game) */
-    if (now.QuadPart - (base.QuadPart + ticks * freq.QuadPart / rate) > (display_present_sync() ? period / 8 : 2 * period)) {
+    if (now.QuadPart - (base.QuadPart + clock_at(ticks, freq.QuadPart, rate)) > (display_present_sync() ? period / 8 : 2 * period)) {
         base = now;
         ticks = 0;
     }
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
         if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000; }
-    long long due = base.QuadPart + ticks * freq.QuadPart / rate;
+    long long due = base.QuadPart + clock_at(ticks, freq.QuadPart, rate);
+#ifdef PS5_FRAME_GEN
+    wait_with_midpoint(due, freq.QuadPart, timer);
+    return;
+#endif
     for (;;) {
         QueryPerformanceCounter(&now);
         long long left = due - now.QuadPart;

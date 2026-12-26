@@ -1,3 +1,87 @@
+# Mega Mash Sisters: the PS5 port
+
+**This repository is a PS5 port based on [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate); it is not that project's
+PC release, and that project's own README follows below, unchanged.**
+
+<img src="docs/ps5/icon.png" width="160" alt="The port's icon">
+
+OpenSmash-Ultimate turns your own copy of *Super Smash Bros. Ultimate* (version 13.0.5) into a native program. This repository has its whole
+source with the changes for the PS5 on top. There is no download of this port: the downloads, website, Discord and bug form in the lower README
+belong to OpenSmash-Ultimate and know nothing of the port. The CI workflows it lists (`.github/workflows/`) and its bug form are left out
+here, so the few tests that read those files fail.
+
+**This repository contains no game.** No game code, pictures, sounds, shaders, saves, keys or firmware are in it, and none may be added: not in
+a commit, an issue, a pull request or a release. You need your own copy of the game, your own keys and your own firmware. Everything that a build
+makes holds the game's code or data: never share it. Please do not ask here for any of these.
+
+You also need a console that runs homebrew. This project does not help with that part.
+
+## What the port adds
+
+- the game on the PS5 with Direct3D 11 through DXVK and the RADV driver, at 1920x1080 and 60 Hz
+- a second variant at 3840x2160 and 120 Hz, with frame generation and Native AA (AMD FSR 3.1) as choices in the settings menu
+- FSR 1 upscaling, and a settings menu for the controller
+- DualSense controllers, with motion; controllers that go away and come back; the console's own keyboard
+- shaders made ahead on the PC, and prepared at the first start and while a match loads
+
+Online play is off in this port.
+
+## Where the port's files are
+
+| Folder | What |
+|---|---|
+| `runtime/ps5/` | the PS5's part of the runtime; frame generation and Native AA in `runtime/ps5/fg/` |
+| `runtime/ps4/`, `tools/ps4/` | the PS4 layer that the PS5's builds on |
+| `tools/ps5/` | compiles the runtime for the PS5 |
+| `tools/rebuild5/` | the rebuild tool: from your game files to the finished application folder |
+
+Everything else is OpenSmash-Ultimate, with changes in the runtime's shared files.
+
+## Build the port
+
+The rebuild tool runs on Windows. It needs Python 3.12 or later with Pillow and pycryptodomex, Git, the toolchain that its README lists, and about
+100 GB of space. **The tool has not been run from start to end yet;** its stages were tried one by one, some only as dry runs.
+
+    git clone <address of this repository>
+    cd <folder>/tools/rebuild5
+    copy rebuild5.toml.example rebuild5.toml
+
+Fill in your own paths in `rebuild5.toml`. For the source, name this clone and the commit you have (`git rev-parse HEAD` prints it):
+
+    port_source = '..\..'
+    port_commit = '<the 40-digit id>'
+
+Then:
+
+    python -B rebuild5.py run --only s40
+    python -B rebuild5.py run
+
+The first line looks whether all tools are there and names what is missing. `run` can be stopped and started again. See [tools/rebuild5/README.md](tools/rebuild5/README.md).
+
+**Not complete yet:** the build also needs a folder of helper sources (`base_tree`: DXVK with the changes for the PS5, and the scripts that compile
+the libraries). It is not in this repository yet, so this source cannot be built from a fresh clone alone.
+<!-- TO DO: remove this paragraph when the folder is published. The files named GAPS-*.md in tools/rebuild5 have the details. -->
+
+Never commit `rebuild5.toml`: it has the places of your game and your keys. Git ignores it.
+
+## How this port was written
+
+The port's code, its build tooling and this documentation were written largely with the help of AI coding assistants, directed, tested and
+reviewed on real hardware by the port's author. Bug reports are welcome.
+
+## Licence of the port
+
+GNU General Public License, version 3 or (at your option) any later version: [LICENSE](LICENSE). Parts from other projects keep their own
+licences: [NOTICE.md](NOTICE.md) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+Icon: (c) the port's author, all rights reserved.
+
+This port is not affiliated with OpenSmash-Ultimate, Nintendo, Bandai Namco, Sora Ltd. or Sony. All names belong to their owners.
+
+---
+
+*From here on: the README of OpenSmash-Ultimate, unchanged.*
+
 # OpenSmash-Ultimate
 
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/pkgyYGf3YB)

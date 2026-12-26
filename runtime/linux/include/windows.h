@@ -6,6 +6,9 @@
  * DXVK's windows_base.h, which its Direct3D headers need anyway (DWORD and LONG are 32-bit,
  * as on Windows). Only what the runtime calls is here.
  *
+ * The PS4 (the SSBU port) uses it too, as macOS does: memory and the write watch, and waiting on
+ * an address, are runtime/ps4's; ps4_compat.h (runtime/ps4/include) is included before it.
+ *
  * macOS builds use it too, with the same win32.c; what differs there (memory with 16 KiB pages,
  * arm64 fibers, Mach thread ids, the profiler) is in runtime/macos/, whose include folder comes
  * first and has small stand-ins for DXVK's two headers. */
@@ -132,7 +135,11 @@ static inline PVOID InterlockedExchangePointer(PVOID volatile *p, PVOID v) { ret
 /* ---- locks and condition variables ------------------------------------------------------- */
 typedef struct SRWLOCK { pthread_rwlock_t l; } SRWLOCK, *PSRWLOCK;
 #define SRWLOCK_INIT {PTHREAD_RWLOCK_INITIALIZER}
+#ifdef __ORBIS__   /* (made at its first use, as every SRWLOCK_INIT one is) */
+static inline void InitializeSRWLock(SRWLOCK *l) { l->l = PTHREAD_RWLOCK_INITIALIZER; }
+#else
 static inline void InitializeSRWLock(SRWLOCK *l) { pthread_rwlock_init(&l->l, NULL); }
+#endif
 static inline void AcquireSRWLockExclusive(SRWLOCK *l) { pthread_rwlock_wrlock(&l->l); }
 static inline void ReleaseSRWLockExclusive(SRWLOCK *l) { pthread_rwlock_unlock(&l->l); }
 static inline void AcquireSRWLockShared(SRWLOCK *l) { pthread_rwlock_rdlock(&l->l); }
@@ -140,7 +147,12 @@ static inline void ReleaseSRWLockShared(SRWLOCK *l) { pthread_rwlock_unlock(&l->
 static inline BOOLEAN TryAcquireSRWLockExclusive(SRWLOCK *l) { return pthread_rwlock_trywrlock(&l->l) == 0; }
 static inline BOOLEAN TryAcquireSRWLockShared(SRWLOCK *l) { return pthread_rwlock_tryrdlock(&l->l) == 0; }
 
+#if defined(__APPLE__) || defined(__ORBIS__)
 #ifdef __APPLE__
+#define RT_CS_SELF() ((DWORD)pthread_mach_thread_np(pthread_self()))
+#else
+#define RT_CS_SELF() ((DWORD)gettid())   /* (the PS4's mutex is a pointer to the kernel's: its owner is not ours to read) */
+#endif
 /* Recursive, as on Windows. Darwin's mutex keeps its owner to itself, so the holder's thread id
  * (GetCurrentThreadId's, 0 when free) is noted here, with the depth of its recursion: read
  * only, by other threads, for freeze reports. */
@@ -153,7 +165,7 @@ void InitializeCriticalSection(CRITICAL_SECTION *cs);
 static inline BOOL InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin) { (void)spin; InitializeCriticalSection(cs); return TRUE; }
 static inline void EnterCriticalSection(CRITICAL_SECTION *cs) {
     pthread_mutex_lock(&cs->m);
-    if (!cs->depth++) cs->OwningThread = (DWORD)pthread_mach_thread_np(pthread_self());
+    if (!cs->depth++) cs->OwningThread = RT_CS_SELF();
 }
 static inline void LeaveCriticalSection(CRITICAL_SECTION *cs) {
     if (!--cs->depth) cs->OwningThread = 0;
@@ -161,7 +173,7 @@ static inline void LeaveCriticalSection(CRITICAL_SECTION *cs) {
 }
 static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION *cs) {
     if (pthread_mutex_trylock(&cs->m)) return FALSE;
-    if (!cs->depth++) cs->OwningThread = (DWORD)pthread_mach_thread_np(pthread_self());
+    if (!cs->depth++) cs->OwningThread = RT_CS_SELF();
     return TRUE;
 }
 static inline void DeleteCriticalSection(CRITICAL_SECTION *cs) { pthread_mutex_destroy(&cs->m); }
@@ -453,6 +465,11 @@ BOOL IsDebuggerPresent(void);   /* (a tracer is attached: /proc/self/status; mac
 int rt_frame_walk(uint64_t pc, uint64_t lr, uint64_t fp, void **frames, int max);
 int rt_thread_frames(unsigned thread_id, void **frames, int max, uint64_t *pc, uint64_t *lr);
 const char *rt_exe_path(void);
+#elif defined(__ORBIS__)
+/* The PS4 (runtime/ps4/platform.c): a frame-pointer chain from a signal handler's context (pc
+ * first, then each return address), and whether memory can be read - both without faulting. */
+int rt_frame_walk(uint64_t pc, uint64_t lr, uint64_t fp, void **frames, int max);
+int rt_readable(const void *p, size_t n);
 #endif
 /* ---- context, the TEB, and exceptions -------------------------------------------------------- */
 /* The x64 CONTEXT the rollback (hle_rb_state.c) and the host's fault report use: the general-

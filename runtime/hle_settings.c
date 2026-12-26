@@ -385,6 +385,17 @@ void settings_restart(void) {
     posix_spawnattr_destroy(&attr);
     fprintf(stderr, "[settings] could not start the game again (error %d)\n", err);
 }
+#elif defined(__ORBIS__)
+/* The PS4: the system starts the app's eboot again in place of this one (libSceSystemService). */
+int sceSystemServiceLoadExec(const char *path, const char *args[]);
+
+void settings_restart(void) {
+    fprintf(stderr, "[settings] starting the game again\n");
+    fflush(stderr);
+    fflush(stdout);
+    int err = sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
+    fprintf(stderr, "[settings] could not start the game again (%#x): close it and start it from the home screen\n", (unsigned)err);
+}
 #else
 void settings_restart(void) {
     if (online_files)

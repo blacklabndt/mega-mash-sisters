@@ -185,12 +185,13 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
  * before the first frame) is zenity's (GNOME's dialog tool), else kdialog's, else the terminal's.
  * macOS: an alert over the game's window (macos/window.m: AppKit's, on the main thread; it shows
  * in the game's full-screen space too, and takes the keyboard), else the terminal's. */
-#include <spawn.h>
 #include <strings.h>
-#include <sys/wait.h>
 #include <unistd.h>
-
+#ifndef __ORBIS__
+#include <spawn.h>
+#include <sys/wait.h>
 extern char **environ;
+#endif
 
 static size_t utf8_of(const u16 *w, size_t n, char *out, size_t cap) {   /* UTF-16 -> UTF-8 */
     size_t o = 0;
@@ -233,6 +234,9 @@ static size_t count16(const u16 *w) { size_t n = 0; while (w[n]) n++; return n; 
 #ifdef __APPLE__
 /* (macos/window.m) 1 OK (the answer in text), 0 cancelled, -1 no window */
 int rt_window_ask_text(const char *prompt, const char *initial, char *text, size_t cap);
+#elif defined(__ORBIS__)
+/* A console starts no other program: "could not run", so the initial text is the answer. */
+static int run_dialog(char *const argv[], char *out, size_t cap) { (void)argv; (void)out; (void)cap; return -1; }
 #else
 /* Run a dialog program; its standard output (trailing newline dropped) into out. Returns its
  * exit status, or -1 if it could not run. */
@@ -303,6 +307,10 @@ static int ask_text_now(const char *prompt, const char *initial, int multiline, 
     return 1;
 }
 
+#if defined SSBU_PS5 && !defined PS5_NO_IME59
+#include "ps5/ime59.h"
+#endif
+
 static int ask_text(const char *prompt, const char *initial, int multiline, char *text, size_t cap) {
     watchdog_pause(1);   /* (the game waits for the dialog: no frames meanwhile) */
     int ok = ask_text_now(prompt, initial, multiline, text, cap);
@@ -344,6 +352,27 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
     size_t n;
     const char *how = getenv("SSBU_SWKBD");
     for (;;) {
+#if defined SSBU_PS5 && !defined PS5_NO_IME59
+        /* IME59: the PS5's own keyboard. Without its dialog (-1) the on-screen keyboard below asks. Offsets beyond those
+         * above: switchbrew's Software_Keyboard page and libnx's SwkbdArgCommon. */
+        if (!how) {
+            Ime59Ask ask59 = {
+                .header = header, .sub = sub, .guide = guide, .initial = initial,
+                .mode = ld32(arg), .left = ld16(arg + 0x16), .right = ld16(arg + 0x18), .invalid = ld32(arg + 0x1C), .password = ld32(arg + 0x3B4),
+                .min_len = min_len, .max_len = max_len, .multiline = multiline,
+                .room = !utf8 && out && ld64(out) && ld64(out + 8) / 2 > 1 && ld64(out + 8) / 2 <= 1000 ? (u32)(ld64(out + 8) / 2 - 1) : 0,
+            };
+            u32 n59 = 0;
+            ok = ime59_ask(&ask59, answer, &n59);
+            if (ok > 0) { n = n59; break; }
+            if (!ok) {   /* the text there was */
+                n = ni < (size_t)max_len ? ni : (size_t)max_len;
+                memcpy(answer, initial, n * sizeof *answer);
+                answer[n] = 0;
+                break;
+            }
+        }
+#endif
         if (how && !strncasecmp(how, "text:", 5)) {   /* (tests: answered at once, as on Windows) */
             snprintf(text8, sizeof text8, "%s", how[5] ? how + 5 : init8);
             fprintf(stderr, "[swkbd] answered with SSBU_SWKBD's text (%d bytes)\n", (int)strlen(text8));
@@ -365,7 +394,18 @@ HLE(_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE) {
                 fprintf(stderr, "[swkbd] \"%s\" (%d to %d characters): %s\n", title[0] ? title : guide8, min_len, max_len,
                         ok == 1 ? "typed on the on-screen keyboard" : ok == 0 ? "cancelled" : "no frame to draw it over: the text box");
             }
+#if defined SSBU_PS5 && !defined PS5_NO_BUG55K
+            /* BUG55K: there is no text box here. Asked again and again, a text shorter than the least allowed never got longer. */
+            (void)ask_text;
+            if (ok < 0) {
+                ok = (int)ni >= min_len;
+                snprintf(text8, sizeof text8, "%s", init8);
+                fprintf(stderr, "[bug55k] keyboard asked for (%s), %d to %d characters, %zu there: %s\n", prompt, min_len, max_len, ni,
+                        ok ? "answered with those" : "cancelled");
+            }
+#else
             if (ok < 0) ok = ask_text(prompt, init8, multiline, text8, sizeof text8);
+#endif
         }
         n = utf16_of(ok ? text8 : init8, answer, sizeof answer / sizeof *answer);
         if ((int)n > max_len) answer[n = (size_t)max_len] = 0;

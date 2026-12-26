@@ -26,10 +26,15 @@
 
 #include "host.h"
 #include "config_folder.h"
+#include "debug_profile.h"
 #include "display.h"
 #include "gpu_menu.h"
 #include "gpu_news.h"
 #include "audio.h"
+#ifdef SSBU_AMD_FG
+#include "fg-control.h"
+FgState fg_state;
+#endif
 #include "gpu_overlay.h"
 #include "gpu_renderer.h"
 #include "language.h"
@@ -182,6 +187,10 @@ void menu_mouse_move(int x, int y, int w, int h) {
     if (at != mouse_at) { InterlockedExchange(&mouse_at, at); InterlockedExchange(&mouse_moved, 1); }
 }
 
+/* (the PS4's pads, runtime/ps4/pad.c: L3+R3) open or close it at the next frame */
+static volatile LONG toggle_asked;
+void menu_request_toggle(void) { InterlockedExchange(&toggle_asked, 1); }
+
 /* ---- what can be pressed ---------------------------------------------------------------- */
 enum
 { /* (from keys, pads or the test script) */
@@ -224,7 +233,47 @@ enum
 #define SUB_PAGE(p) ((p) == P_REMAP || (p) == P_KEYS || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS || (p) == P_CUSTOM || (p) == P_ASSIGN || (p) == P_CTRLS) /* (a page of the Controllers page's) */
 /* Where B / Backspace and the Back rows go from a page of the Controllers page's: Buttons, Sticks and Rumble are inside Customize controller. */
 #define PARENT_PAGE(p) ((p) == P_REMAP || (p) == P_STICKS || (p) == P_RUMBLE || (p) == P_INPUTS ? P_CUSTOM : (p) == P_CUSTOM ? P_CTRLS : P_PADS)
+#ifdef __ORBIS__   /* (the PS4: the first page is its graphics - resolution, FSR - not a window's) */
+static const char *const PAGE_NAMES[PAGES] = {"Graphics", "Controllers", "Online", "Game", "Lobby", "Mods", "Experimental"};
+#else
 static const char *const PAGE_NAMES[PAGES] = {"Display", "Controllers", "Online", "Game", "Lobby", "Mods", "Experimental"};
+#endif
+#ifdef SSBU_PS5   /* MENU56: the pages the PS5 has (Online, Lobby, Mods and Experimental are not tried there) */
+static const int SHOWN_PAGES[] = {P_DISPLAY, P_PADS, P_GAME};
+#ifndef PS5_BUILD_NAME   /* (the build names itself: -DPS5_BUILD_NAME=\"...\") */
+#define PS5_BUILD_NAME "unnamed"
+#endif
+/* PS5 HOOKS, STUBS FOR NOW: frame generation and Native AA. The renderer's side replaces them with functions of the same
+ * names (these are weak); a row shows as soon as its function returns 1. change: turn the option on or off first; value:
+ * what the row says ("Off", "On - waiting for a match"). */
+__attribute__((weak)) int ps5_menu_frame_generation(int change, char *value, size_t size) { (void)change; (void)value; (void)size; return 0; }
+__attribute__((weak)) int ps5_menu_native_aa(int change, char *value, size_t size) { (void)change; (void)value; (void)size; return 0; }
+
+/* The controls as they are printed on a DualSense (controllers.ini has SDL's names) */
+static void control56(const char *map, char *out, size_t size) {
+    static const char *const NAMES[][2] = {{"south", "Cross"}, {"east", "Circle"}, {"west", "Square"}, {"north", "Triangle"}, {"leftshoulder", "L1"},
+        {"rightshoulder", "R1"}, {"lefttrigger", "L2"}, {"righttrigger", "R2"}, {"leftstick", "L3"}, {"rightstick", "R3"}, {"back", "Touch pad"},
+        {"start", "Options"}, {"dpup", "D-pad up"}, {"dpdown", "D-pad down"}, {"dpleft", "D-pad left"}, {"dpright", "D-pad right"}};
+    size_t o = 0;
+    out[0] = 0;
+    while (*map && o + 1 < size) {
+        size_t n = strcspn(map, ",");
+        const char *name = NULL;
+        for (u32 i = 0; i < sizeof NAMES / sizeof *NAMES; i++) if (strlen(NAMES[i][0]) == n && !strncmp(map, NAMES[i][0], n)) name = NAMES[i][1];
+        o += (size_t)snprintf(out + o, size - o, "%s%.*s", o ? ", " : "", name ? (int)strlen(name) : (int)n, name ? name : map);
+        map += n;
+        while (*map == ',' || *map == ' ') map++;
+    }
+}
+#else
+static const int SHOWN_PAGES[] = {P_DISPLAY, P_PADS, P_ONLINE, P_GAME, P_LOBBY, P_MODS, P_EXP};
+#endif
+enum { NSHOWN = sizeof SHOWN_PAGES / sizeof *SHOWN_PAGES };
+static int page_step(int from, int dir) {
+    int i = 0;
+    while (i < NSHOWN - 1 && SHOWN_PAGES[i] != from) i++;
+    return SHOWN_PAGES[((i + dir) % NSHOWN + NSHOWN) % NSHOWN];
+}
 enum { K_INFO, K_CHOICE, K_ACTION, K_TEXT };
 enum { W_NONE, W_NOW, W_RESTART };
 enum {
@@ -244,6 +293,7 @@ enum {
     R_OSK = 500,          /* the game's own text box (menu_osk_run) */
     /* (after the ranges above) */
     R_ASSIGN, R_ASSIGN_BACK, R_ASSIGN_WAIT, R_REMAP_RESET, R_STICKS_RESET, R_RUMBLE_RESET, R_CTRLS, R_CTRLS_BACK,
+    R_AMD_FG, R_UPSCALER, R_SHARPNESS, R_PROFILE, R_PS5_FG, R_PS5_AA,   /* (the consoles' Graphics page) */
     R_ROOM_FIRST = 600    /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
 };
 _Static_assert(R_MOTION < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
@@ -483,7 +533,11 @@ static void changed(int when)
     if (when == W_RESTART && !restart_pending)
     {
         restart_pending = 1;
+#ifdef __ORBIS__
+        menu_toast("Saved: takes effect when the game starts again (Restart game, below)");
+#else
         menu_toast("Saved: takes effect when the game starts again (Game > Restart)");
+#endif
     }
 }
 
@@ -1018,6 +1072,18 @@ static void set_pad_notes(const PadInfo *pad)
         if (rows[i].id >= R_PAD_LAYOUT && rows[i].id <= R_PAD_RESET && rows[i].id != R_PAD_TEST)
             snprintf(rows[i].note, sizeof rows[i].note, "[%.40s]", section);
 }
+/* The PS4's resolutions (render_scale: the game's 1920x1080 times these) and FSR's sharpness (stops below its strongest) */
+static const float PS4_SCALES[] = {1.0f, 0.85f, 0.75f, 0.6667f, 0.5f};
+static const char *const PS4_SCALE_VALUES[] = {"1", "0.85", "0.75", "0.6667", "0.5"};
+static const char *const PS4_SCALE_NAMES[] = {"100% (1920 x 1080)", "85% (1632 x 918)", "75% (1440 x 810)", "67% (1280 x 720)", "50% (960 x 540)"};
+static const float SHARPNESS[] = {0.0f, 0.2f, 0.5f, 1.0f};
+static const char *const SHARPNESS_VALUES[] = {"0", "0.2", "0.5", "1"};
+static const char *const SHARPNESS_NAMES[] = {"maximum", "high", "medium", "low"};
+static int nearest(const float *v, int n, float x) {
+    int best = 0;
+    for (int i = 1; i < n; i++) if (fabsf(v[i] - x) < fabsf(v[best] - x)) best = i;
+    return best;
+}
 
 static void build(void)
 {
@@ -1048,6 +1114,42 @@ static void build(void)
     switch (page)
     {
     case P_DISPLAY:
+#ifdef __ORBIS__  /* (the PS4: no window, one screen - its resolution, FSR 1, the frame rate) */
+        r = add(R_SCALE, K_CHOICE, W_RESTART, "Resolution",
+                "The size the game draws at: lower is less work for the PS4's graphics chip in busy scenes, and the upscaling below stretches it to the screen. Takes effect when the game starts again (Restart, below).");
+        snprintf(r->value, sizeof r->value, "%s", PS4_SCALE_NAMES[nearest(PS4_SCALES, 5, ds.render_scale > 0 ? ds.render_scale : 1)]);
+        note_env(r, "SSBU_RENDER_SCALE");
+        r = add(R_UPSCALER, K_CHOICE, W_NOW, "Upscaling",
+                "How a resolution below 100% reaches the screen. FSR 1 (AMD FidelityFX Super Resolution): edges kept clean, then sharpened. Bilinear: a plain stretch, softer.");
+        snprintf(r->value, sizeof r->value, "%s", ds.upscaler == UPSCALE_FSR ? "FSR 1" : "bilinear");
+        note_env(r, "SSBU_UPSCALER");
+        r = add(R_SHARPNESS, K_CHOICE, W_NOW, "FSR sharpness", "How strongly FSR 1 sharpens the stretched picture.");
+        snprintf(r->value, sizeof r->value, "%s", SHARPNESS_NAMES[nearest(SHARPNESS, 4, ds.fsr_sharpness)]);
+        note_env(r, "SSBU_FSR_SHARPNESS");
+#ifdef SSBU_AMD_FG
+        r = add(R_AMD_FG, K_CHOICE, W_NOW, "AMD FSR 3.1 Frame Generation",
+                "Offline 120 Hz only. May add input delay. Native frames continue until motion and timing checks pass. Resets to Off on restart.");
+        snprintf(r->value,sizeof r->value,"%s",!fg_state.requested?"Off":fg_state.active?"On":fg_state.reason);
+#endif
+#ifdef SSBU_PS5   /* PS5 HOOK: the rows of the two functions at the top */
+        char hook[200] = "";
+        if (ps5_menu_frame_generation(0, hook, sizeof hook)) {
+            r = add(R_PS5_FG, K_CHOICE, W_NONE, "Frame generation", "Adds a computed frame between every two of the game's, for smoother motion on a 120 Hz screen. Offline matches only.");
+            snprintf(r->value, sizeof r->value, "%s", hook);
+        }
+        if (ps5_menu_native_aa(0, hook, sizeof hook)) {
+            r = add(R_PS5_AA, K_CHOICE, W_NONE, "Anti-aliasing (FSR 3.1 Native AA)", "Smooths jagged edges in matches. May leave faint trails behind fast motion.");
+            snprintf(r->value, sizeof r->value, "%s", hook);
+        }
+#endif
+        r = add(R_OVERLAY, K_CHOICE, W_NOW, "Frame rate in the corner", "The frame rate and a graph of frame times.");
+        snprintf(r->value, sizeof r->value, "%s", on_off(overlay_on ? *overlay_on : ds.overlay));
+        note_env(r, "SSBU_OVERLAY");
+        add(R_PROFILE, K_ACTION, W_NONE, "Save a profile (10 s)",
+            "Closes this menu and records for 10 seconds where the time goes (reports/profile_<number>.txt in the game's data folder), for fixing slowdowns: keep playing meanwhile.");
+        add(R_RESTART, K_ACTION, W_NONE, restart_pending ? "Restart now" : "Restart the game", "Starts the game again, at the resolution chosen. A match in progress is lost.");
+        break;
+#endif
 #ifdef __APPLE__
         r = add(R_WINDOW, K_CHOICE, W_NOW, "Window", "Windowed: a normal window. Borderless and full screen: macOS's full screen, in a space of its own. Option+Return switches too.");
 #else
@@ -1173,7 +1275,13 @@ static void build(void)
     case P_PADS:
         if (!npads_connected)
         {
-            r = add(R_NONE, K_INFO, W_NONE, "Controllers", "Plug in or pair a controller: it shows here as it connects. The keyboard works too (see below).");
+            r = add(R_NONE, K_INFO, W_NONE, "Controllers", 
+#ifdef SSBU_PS5
+                    "Turn on a controller, and give each player a user on the PS5: it shows here as it connects."
+#else
+                    "Plug in or pair a controller: it shows here as it connects. The keyboard works too (see below)."
+#endif
+                    );
             snprintf(r->value, sizeof r->value, ui_text("none connected"));
         }
         else
@@ -1181,6 +1289,9 @@ static void build(void)
             r = add(R_CTRLS, K_ACTION, W_NONE, "Customize controllers...", "Each connected controller's buttons, sticks and rumble: one row a controller.");
             snprintf(r->value, sizeof r->value, "%d connected", npads_connected);
         }
+#ifdef SSBU_PS5   /* (players are the PS5's users; the rest is the keyboard's and a window's) */
+        break;
+#endif
         if (npads_connected >= 2) /* (one controller has nothing to switch) */
             add(R_ASSIGN, K_ACTION, W_NONE, "Switch player...", "Choose which controller is player 1, 2, 3 ...: press A on each, in order.");
         r = add(R_KEYBOARD, K_CHOICE, W_NOW, "Keyboard plays as",
@@ -1208,7 +1319,11 @@ static void build(void)
             else
                 snprintf(label, sizeof label, "No player");
             r = add(R_PADSEL_FIRST + s, K_ACTION, W_NONE, label, "This controller's buttons, sticks and rumble.");
+#ifdef SSBU_PS5
+            snprintf(r->value, sizeof r->value, "DualSense");
+#else
             snprintf(r->value, sizeof r->value, "%.80s", pads[s].name);
+#endif
         }
         break;
     case P_CUSTOM:
@@ -1265,8 +1380,13 @@ static void build(void)
             int b = REMAP_ORDER[i];
             char label[24];
             snprintf(label, sizeof label, "%s", pad_button_name(b));
+#ifdef SSBU_PS5
+            r = add(R_REMAP_FIRST + b, K_ACTION, W_NOW, label, "Circle: then press the button that should do this. Square: its default again.");
+            control56(pad->map[b], r->value, sizeof r->value);
+#else
             r = add(R_REMAP_FIRST + b, K_ACTION, W_NOW, label, "A or Enter: then press the control for this button. Y or Delete: its default again.");
             snprintf(r->value, sizeof r->value, "%s", pad->map[b]);
+#endif
         }
         if (pad)
             add(R_REMAP_RESET, K_ACTION, W_NOW, "Reset buttons to defaults", "Every button of this controller back to its default control. Asks first.");
@@ -1558,7 +1678,9 @@ static void build(void)
     }
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
-#ifdef __APPLE__
+#ifdef __ORBIS__
+        static const char *const KEYS[][2] = {{"L3 + R3", "this menu (or hold Options and the touch pad for a second)"}};
+#elif defined __APPLE__
         static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1, Cmd+1", "frame rate on / off"}, {"F2, Cmd+2", "details"}, {"F3, Cmd+3", "screenshot (screenshots folder)"}, {"Option+Return", "full screen (or Ctrl+Cmd+F)"}};
 #else
         static const char *const KEYS[][2] = {{"Esc / Home button", "this menu (or hold - and + for a second)"}, {"F1", "frame rate on / off"}, {"F2", "details"}, {"F3", "screenshot (screenshots folder)"}, {"F11, Alt+Enter", "full screen"}};
@@ -1572,13 +1694,22 @@ static void build(void)
         snprintf(r->value, sizeof r->value, "%s", version[0] ? version : "unknown (no version.txt)");
         r = add(R_NONE, K_INFO, W_NONE, "OpenSmash (recomp)", "The OpenSmash commit this folder's sources are at, and its date (tools/source_version.txt).");
         snprintf(r->value, sizeof r->value, "%s", source_version[0] ? source_version : "unknown");
+#ifdef SSBU_PS5
+        r = add(R_NONE, K_INFO, W_NONE, "Port build", "Which build of the PS5 port this is: name it when you report a problem.");
+        snprintf(r->value, sizeof r->value, "%s", PS5_BUILD_NAME);
+#else
         r = add(R_NONE, K_INFO, W_NONE, "Launcher", "The version of the OpenSmash launcher that started the game.");
         snprintf(r->value, sizeof r->value, "%s", launcher_version[0] ? launcher_version : "not started from the launcher");
+#endif
         break;
     }
     static Row packed[MENU_ROWS];
     int n = 0, cur = sel[page];
+#ifdef __ORBIS__   /* (the sections are the window's: they would put the frame rate behind "advanced") */
+    if (0)
+#else
     if (page == P_DISPLAY)
+#endif
     { /* the rows in sections, each under a slim name (the page has 12 rows: they are easier to find in groups) */
         enum { H = 0 };
         static const struct { int id; const char *name; } ORDER[] = {
@@ -1847,6 +1978,21 @@ static void change(const Row *row, int dir)
         display_set_hide_cursor(!ds.hide_cursor);
         set_display("hide_cursor", ds.hide_cursor ? "0" : "1");
         break;
+#ifdef SSBU_AMD_FG
+    case R_AMD_FG:
+        fg_toggle(&fg_state);
+        menu_toast(fg_state.requested ? "Frame generation requested" : "Frame generation off");
+        return;
+#endif
+#ifdef SSBU_PS5
+    case R_PS5_FG:
+    case R_PS5_AA:
+    {
+        char said[200] = "";
+        (row->id == R_PS5_FG ? ps5_menu_frame_generation : ps5_menu_native_aa)(1, said, sizeof said);
+        return;
+    }
+#endif
     case R_OVERLAY:
         if (overlay_on)
             *overlay_on = !*overlay_on;
@@ -1903,6 +2049,12 @@ static void change(const Row *row, int dir)
 #endif
     case R_SCALE:
     {
+#ifdef __ORBIS__
+        int k = cycle(nearest(PS4_SCALES, 5, ds.render_scale > 0 ? ds.render_scale : 1), 5, dir);
+        set_display("render_scale", PS4_SCALE_VALUES[k]);
+        display_set_render_scale(PS4_SCALES[k]);   /* (the renderer takes it at its next present: gpu_d3d11.c scale_wanted) */
+        break;
+#endif
         static const char *const SCALES[] = {"1", "auto", "1.5", "2", "3"};
         static const float VALUES[] = {1, 0, 1.5f, 2, 3};
         int n = sizeof SCALES / sizeof *SCALES, i = -1;
@@ -1961,6 +2113,18 @@ static void change(const Row *row, int dir)
         set_display("renderer", renderer_name(next));
         set_display("renderer_menu", renderer_name(next)); /* (#429: kept over an older launcher's renderer = d3d11: gpu_display.c) */
         display_set_renderer(next); /* (shown now; the renderer is chosen at the next start) */
+        break;
+    }
+    case R_UPSCALER: {
+        int u = ds.upscaler == UPSCALE_FSR ? UPSCALE_BILINEAR : UPSCALE_FSR;
+        display_set_upscaler(u);
+        set_display("upscaler", u == UPSCALE_FSR ? "fsr" : "bilinear");
+        break;
+    }
+    case R_SHARPNESS: {
+        int k = cycle(nearest(SHARPNESS, 4, ds.fsr_sharpness), 4, dir);
+        display_set_fsr_sharpness(SHARPNESS[k]);
+        set_display("fsr_sharpness", SHARPNESS_VALUES[k]);
         break;
     }
 #ifdef _WIN32
@@ -2364,6 +2528,9 @@ static void action(const Row *row)
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
+#elif defined(__ORBIS__)   /* (no other program to open it) */
+        menu_toast("Change controllers.ini from a PC: it is in the config folder of the game's data");
+        break;
 #else
         char cmd[MAX_PATH + 64];
 #ifdef __APPLE__
@@ -2414,6 +2581,11 @@ static void action(const Row *row)
         for (int i = 0; i < nmenu_mods; i++)
             menu_mods[i].on = 0;
         changed(W_RESTART);
+        break;
+    case R_PROFILE:
+        close_menu();
+        if (!profile_running()) profile_start(10.0);
+        menu_toast("Recording a profile for 10 seconds: keep playing");
         break;
     }
 }
@@ -2844,11 +3016,11 @@ static void event(int ev, unsigned ch)
         break;
     case EV_NEXT:
     case EV_PREV:
-        page = SUB_PAGE(page) ? P_PADS : cycle(page, PAGES, ev == EV_NEXT ? 1 : -1);
+        page = SUB_PAGE(page) ? P_PADS : page_step(page, ev == EV_NEXT ? 1 : -1);
         break;
     case EV_CHAR:
-        if (ch >= '1' && ch < '1' + PAGES)
-            page = (int)(ch - '1');
+        if (ch >= '1' && ch < '1' + NSHOWN)
+            page = SHOWN_PAGES[ch - '1'];
         else if (ch == ' ' && row && selectable(row))
             action(row);
         break;
@@ -3323,6 +3495,7 @@ int menu_frame(int *overlay, int f3)
     int focused = gfx_window_focused();
     int toggle = guide && !guide_held && (focused || open_);
     guide_held = guide;
+    if (InterlockedExchange(&toggle_asked, 0)) toggle = 1;   /* (the PS4's L3+R3) */
     if (combo && combo_armed && (focused || open_))
     {
         if (!combo_since)
@@ -4428,13 +4601,13 @@ void menu_draw(float w, float h)
     /* the pages: tabs across the top, between the L and R buttons that switch them */
     float tab_y = py + 92 * s, tab_h = 56 * s, icon = 56 * s;
     float lx = px + 32 * s, rx_icon = px + pw - 32 * s - icon;
-    float tabs_x = lx + icon + 16 * s, tab_w = (rx_icon - 16 * s - tabs_x) / PAGES;
+    float tabs_x = lx + icon + 16 * s, tab_w = (rx_icon - 16 * s - tabs_x) / NSHOWN;
     button_icon(lx, tab_y + 4 * s, icon, tab_h - 8 * s, s, HIT_PREV, "L");
     button_icon(rx_icon, tab_y + 4 * s, icon, tab_h - 8 * s, s, HIT_NEXT, "R");
-    for (int i = 0; i < PAGES; i++)
+    for (int k = 0; k < NSHOWN; k++)
     {
-        int on = page == i || (SUB_PAGE(page) && i == P_PADS);
-        float x = tabs_x + (float)i * tab_w;
+        int i = SHOWN_PAGES[k], on = page == i || (SUB_PAGE(page) && i == P_PADS);
+        float x = tabs_x + (float)k * tab_w;
         const Hit *t = hit_add(x, tab_y, tab_w, tab_h, HIT_PAGE, i, 0);
         if (on)
         {
@@ -4444,7 +4617,7 @@ void menu_draw(float w, float h)
         else if (hit_at(NULL) == t)
             ovl_rect(x + 2 * s, tab_y, tab_w - 4 * s, tab_h, OVL_RGBA(40, 45, 62, 255));
         char name[32];
-        snprintf(name, sizeof name, "%d %s", i + 1, ui_text(PAGE_NAMES[i]));
+        snprintf(name, sizeof name, "%d %s", k + 1, ui_text(PAGE_NAMES[i]));
         ovl_text(x + (tab_w - text_w(name, 30 * s)) / 2, tab_y + 12 * s, 30 * s, on ? WHITE : GREY, name);
     }
     ovl_rect(px + 20 * s, tab_y + tab_h + 10 * s, pw - 40 * s, 2 * s, OVL_RGBA(60, 66, 90, 255));
@@ -4579,6 +4752,13 @@ void menu_draw(float w, float h)
         wrap(help, (int)((pw - 80 * s) / (13 * s)), wrapped, sizeof wrapped);
         ovl_text(px + 36 * s, help_y + 4 * s, 26 * s, OVL_RGBA(200, 210, 230, 255), wrapped);
     }
+#ifdef __ORBIS__   /* (the DualShock 4 by position: Circle is A, Cross B, Square Y) */
+    ovl_text(px + 36 * s, py + ph - 44 * s, 22 * s, DIM,
+             page == P_REMAP ? "Up/Down: choose   Circle: press a new control   Square: default   Cross: back   L3+R3: close"
+             : page == P_INPUTS ? "The numbers update live   Cross: back   L3+R3: close"
+             : SUB_PAGE(page) ? "Up/Down: choose   Left/Right: change   Circle: select   Cross: back   L3+R3: close"
+                             : "Up/Down: choose   Left/Right: change   Circle: select   L1/R1: page   Cross or L3+R3: close");
+#else
     ovl_text(px + 36 * s, py + ph - 44 * s, 22 * s, DIM, ui_text(
              page == P_REMAP    ? "Up/Down: choose   A/Enter: press a new control   Y/Delete: default   B/Backspace: back   Esc: close"
              : page == P_KEYS   ? "Up/Down: choose   A/Enter: press a new key   Y/Delete: default   B/Backspace: back   Esc: close"
@@ -4586,6 +4766,7 @@ void menu_draw(float w, float h)
              : page == P_ASSIGN ? "A on a controller: its player (not on Back)   B/Backspace or A on Back: done   Esc: close"
              : page == P_STICKS || page == P_RUMBLE || page == P_CUSTOM || page == P_CTRLS ? "Up/Down: choose   Left/Right: change   A/Enter: select   B/Backspace: back   Esc: close"
                                 : "Up/Down: choose   Left/Right: change   A/Enter: select   L/R, Q/E or Tab: page   B/Esc: close"));
+#endif
     /* on top: a question, the text being typed, or a control being waited for */
     if (confirm)
     {
@@ -4615,8 +4796,12 @@ void menu_draw(float w, float h)
         modal_box(w, h, bx, by, bw, bh, s);
         ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, ui_text(q));
         ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, wrapped2);
+#ifdef __ORBIS__
+        ovl_text(bx + 36 * s, by + 140 * s + extra, 26 * s, AMBER, "Circle: yes      Cross: no");
+#else
         mouse_button(bx + 24 * s, by + 128 * s + extra, text_w("A / Enter: yes", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_YES, AMBER, "A / Enter: yes");
         mouse_button(bx + 300 * s, by + 128 * s + extra, text_w("B / Esc: no", 26 * s) + 24 * s, 50 * s, 26 * s, s, HIT_NO, AMBER, "B / Esc: no");
+#endif
     }
     else if (editing)
     {
@@ -4650,7 +4835,13 @@ void menu_draw(float w, float h)
                 ovl_rect(cx, gy + r * cs, cw, cs - 6 * s, on ? OVL_RGBA(225, 60, 60, 255) : OVL_RGBA(40, 45, 62, 255));
                 ovl_text(cx + (cw - text_w(cell, 30 * s)) / 2, gy + r * cs + 10 * s, 30 * s, WHITE, cell);
             }
-        ovl_text(bx + 36 * s, by + bh - 52 * s, 22 * s, DIM, ui_text("Type, then Enter (Esc: cancel). Pad: A types, B deletes, + done, L cancels."));
+        ovl_text(bx + 36 * s, by + bh - 52 * s, 22 * s, DIM, 
+#ifdef __ORBIS__
+                 "Circle: type   Cross: delete   Options: done   L1: cancel"
+#else
+                 ui_text("Type, then Enter (Esc: cancel). Pad: A types, B deletes, + done, L cancels.")
+#endif
+                 );
     }
     else if (capture_key >= 0)
     {
@@ -4672,10 +4863,19 @@ void menu_draw(float w, float h)
         PadInfo *pad = pad_slot >= 0 ? &pads[pad_slot] : NULL;
         snprintf(t, sizeof t, ui_text("Press the control for %s"), pad_button_name(capture_button));
         ovl_text(bx + 36 * s, by + 34 * s, 34 * s, WHITE, t);
+#ifdef SSBU_PS5
+        snprintf(t, sizeof t, "on controller %d", pad ? pad->slot + 1 : 1);
+#else
         snprintf(t, sizeof t, "on %.60s", pad ? pad->name : "the controller");
+#endif
         ovl_text(bx + 36 * s, by + 84 * s, 26 * s, GREY, t);
         ULONGLONG now = GetTickCount64();
-        snprintf(t, sizeof t, ui_text("Esc: cancel   (%d s)"), capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
+#ifdef SSBU_PS5
+        snprintf(t, sizeof t, "Press nothing to cancel   (%d s)",
+#else
+        snprintf(t, sizeof t, ui_text("Esc: cancel   (%d s)"),
+#endif
+                 capture_until > now ? (int)((capture_until - now + 999) / 1000) : 0);
         ovl_text(bx + 36 * s, by + 140 * s, 26 * s, AMBER, t);
     }
 }

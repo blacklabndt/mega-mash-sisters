@@ -334,6 +334,11 @@ int net_region_auto(int *ms) {
     if (region < 0) {   /* (a region was chosen at the start, or nothing answered: ask now, shown when it is known) */
         char line[64];
         if (settings_line_read(NET_REGION_AUTO_FILE, line, sizeof line)) region = net_region_auto_parse(line, &t);
+#ifdef __ORBIS__
+        /* REVIEW: the settings menu's Online page asks this even while offline, and measuring sends a
+         * packet to every region's lobby. On the consoles nothing is sent unless netplay was asked for. */
+        if (region < 0 && !net_configured()) { if (ms) *ms = -1; return -1; }
+#endif
         if (region < 0) region_remeasure();
     }
     if (ms) *ms = region >= 0 ? t : -1;

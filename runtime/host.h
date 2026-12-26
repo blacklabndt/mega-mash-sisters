@@ -23,7 +23,18 @@
  * that (mangled) name: the recompiler forwards the module's own function to it, and the
  * loader binds otherwise-undefined imports to it. Arguments arrive in the guest calling
  * convention (c->x[0..7], c->v[0..7]); results go back in c->x[0] / c->v[0]. */
+#ifdef SSBU_TRACE_HLE_ENTRY
+void rt_trace_hle_entry(const char *name, unsigned *sample);
+#define HLE(sym) static void match_impl_##sym(Cpu *); \
+    void hle_##sym(Cpu *c) { \
+        static unsigned sample; \
+        rt_trace_hle_entry(#sym, &sample); \
+        match_impl_##sym(c); \
+    } \
+    static void match_impl_##sym(Cpu *c)
+#else
 #define HLE(sym) void hle_##sym(Cpu *c)
+#endif
 /* `HLE_WRAP(address) { ... }` wraps a guest function no module exports, at that (hex) address:
  * the recompiler keeps it as f_<address>_orig and sends every caller here instead. */
 #define HLE_WRAP(addr) GuestFn f_##addr##_orig; void hle_wrap_##addr(Cpu *c)
@@ -55,7 +66,13 @@ const char *rt_symbol_at(u64 addr, const char *prefix);   /* a name exported at 
 const char *rt_describe(u64 guest_addr, char *buf, size_t n);   /* "module+0x1234" */
 void rt_backtrace(void);
 void rt_backtrace_thread(HANDLE thread, int max_frames);   /* another thread's guest frames */
+void rt_backtrace_thread_lines(HANDLE thread, int max_frames, void (*line)(const char *text));   /* (Linux, the PS4) */
+#ifdef __ORBIS__
+void rt_backtrace_pthread_lines(pthread_t thread, int max_frames, void (*line)(const char *text));   /* (a thread known by its pthread) */
+#endif
 void kernel_dump_threads(void);
+void kernel_thread_stacks(void (*line)(const char *text));   /* (the PS4: every guest thread's, for a freeze report) */
+void kernel_memory_calls(void (*line)(const char *text));    /* (the PS4: the last heap, mapping and physical memory calls) */
 _Noreturn void rt_fatal(const char *fmt, ...);         /* message + guest backtrace, then exit */
 extern int rt_trace;
 extern const char *rt_data_dir;                        /* where the module images (and romfs.cfg) live */
@@ -74,6 +91,7 @@ u64 rt_module_export(u64 base, const char *symbol);     /* a loaded module's own
 u64 rt_resolve_weak(const char *name);                  /* export or native implementation, or 0 */
 u64 rt_hook_function(u64 target, u64 replace);          /* redirect calls; returns the original */
 GuestFn *rt_detour_entry(GuestFn *body, GuestFn *hook, int allow_new, u32 room); /* patch one function's direct calls */
+void rt_nro_event(const char *event, const char *id, const char *name, u64 base);
 void account_save_id(u64 uid[2]);                       /* (hle_env.c) the id naming a user's save folder */
 
 /* ---- kernel ---------------------------------------------------------------------- */

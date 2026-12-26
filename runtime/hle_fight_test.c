@@ -97,6 +97,16 @@ static void fight_flag_hook(Cpu *c, const u64 args[8], void *unused) {
     /* (only a ready-go that stays cleared ends the fight: one cleared on a predicted frame, or by a "GAME!" a rollback
      * undoes, is set again at the next frame end and takes the end back) */
     if (rb_ra_predicting()) return;
+#ifdef SSBU_AUTOTEST   /* (ps5/autotest: a mark at each fight's end too, for a sequence that waits for the results) */
+    if (was && !on) {
+        static int ends;
+        char nth[24];
+        snprintf(nth, sizeof nth, "fightend:%d", ++ends);
+        fprintf(stderr, "[autotest] a fight has ended (ready-go cleared); input marks \"fightend\" and \"%s\" raised\n", nth);
+        input_seq_mark("fightend");
+        input_seq_mark(nth);
+    }
+#endif
     if (was && !on) InterlockedExchange(&fight_ended, 1);
     else if (!was && on) InterlockedExchange(&fight_ended, 0);
 }
@@ -377,12 +387,12 @@ static void record_before(Cpu *c, const u64 args[8], void *ctx) {
     DebugMatch m = match;
     /* (a networked match: every game plays each player with the tag agreed in the handshake, hle_rb_core.c's record hook
      * just before this one; a tag of this PC's list set here would be this game's alone - the peers would differ) */
-    if (idx >= 0 && idx < 4 && m.tag[idx] >= 0 && net_match_on()) {
+    if (idx >= 0 && idx < DM_PLAYERS && m.tag[idx] >= 0 && net_match_on()) {
         fprintf(stderr, "[fight] debug match: tag%d ignored in a networked match (its tags come from the handshake)\n", idx + 1);
         m.tag[idx] = -1;
     }
     type_was = dm_player(&m, idx, P(u8, st), type_was, match_p2_ok ? match_p2 : NULL);
-    if (idx >= 0 && idx < 4 && m.tag[idx] >= 0)   /* (#152: the name tag the screens left, and the one played: + 0x214 its slot + 1) */
+    if (idx >= 0 && idx < DM_PLAYERS && m.tag[idx] >= 0)   /* (#152: the name tag the screens left, and the one played: + 0x214 its slot + 1) */
         fprintf(stderr, "[fight] debug match: player %d: name tag %u from the screens, %u played (human panel %u)\n", idx, tag_was,
                 ld32(st + 0x214), (unsigned)ld8(st + 0x450));
     if (idx == 0) {
@@ -403,6 +413,9 @@ static void record_before(Cpu *c, const u64 args[8], void *ctx) {
             fprintf(stderr, "[fight] debug match: player 2 is human on controller slot 2 (%s)\n", by);
         }
     }
+#ifdef SSBU_AUTOTEST   /* (player 1's state first, for a player 2 the screens left out) */
+    if (idx == 0) { memcpy(match_p2, P(u8, st), DM_STATE); match_p2_ok = 1; }
+#endif
     if (idx == 1) { memcpy(match_p2, P(u8, st), DM_STATE); match_p2_ok = 1; }
     record_was = was;
     record_type_was = type_was;
@@ -448,7 +461,11 @@ void test_fight_presented(void) {
     if (!end_limit && !match_on) return;
     shown++;
     int ended;
+#ifdef SSBU_AUTOTEST   /* (the flag the game's thread keeps: this thread must not take the kernel's lock, see fight_flag) */
+    long long n = dm_end_frame(&end, (int)fight_flag, &ended);
+#else
     long long n = dm_end_frame(&end, ready_go(), &ended);
+#endif
     test_fight_frame = n;
     if (ended) fprintf(stderr, "[fight] fight off (the game's ready-go cleared) at frame %lld shown, after %lld fight frames\n", shown, end.frames);
     if (n == 1) {

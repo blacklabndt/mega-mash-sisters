@@ -357,7 +357,7 @@ static double link_delay_ms = -1, sim_loss, sim_jitter;
 static unsigned sim_seed = 0x9E3779B9u, sim_lost;
 static unsigned sim_rand(void) { sim_seed ^= sim_seed << 13; sim_seed ^= sim_seed >> 17; sim_seed ^= sim_seed << 5; return sim_seed; }
 int rbl_recv(void *buf, int cap) {
-    if (rbl_relay) return rbl_relay->recv(buf, cap);
+    if (rbl_relay) return (rbl_relay->recv)(buf, cap);   /* (in brackets: recv is a macro in the PS5 build) */
     if (sock == INVALID_SOCKET) return 0;
     if (link_delay_ms < 0) {
         const char *e = getenv("SSBU_RB_LINK_DELAY_MS"), *sim = getenv("SSBU_NET_SIM");

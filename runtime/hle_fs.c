@@ -39,6 +39,18 @@
 #define R_WRITE_FILE_OPEN RESULT(2, 6457)   /* Commit while a file of the mount is open for writing */
 #define R_HOST_FAILURE RESULT(2, 500)       /* (no console counterpart: the PC refused a save file operation) */
 
+/* BUG58C: what a failed write or creation is to the game: 2-0039 when the disk is full (nn::fs::ResultUsableSpaceNotEnough) */
+static u32 write_failure(u32 otherwise) {
+#if defined SSBU_PS5 && !defined PS5_NO_BUG58C
+    DWORD error = GetLastError();
+    static u32 told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 16)
+        fprintf(stderr, "[bug58c] save or cache write failed, error %lu%s\n", (unsigned long)error, error == ERROR_DISK_FULL ? ": the disk is full" : "");
+    if (error == ERROR_DISK_FULL) return RESULT(2, 39);
+#endif
+    return otherwise;
+}
+
 enum { DIR_ENTRY = 0, FILE_ENTRY = 1 };          /* nn::fs::DirectoryEntryType */
 enum { OPEN_READ = 1, OPEN_WRITE = 2, OPEN_APPEND = 4 };
 enum { LIST_DIRS = 1, LIST_FILES = 2 };
@@ -304,7 +316,19 @@ static void rom_unverified_note(void) {
 
 /* romfs.cfg: "<file>\n<byte offset>\n" (the image in place in one file), or "layered\n<layer
  * map>\n<source 0>\n<source 1>...\n" (tools/update.py). */
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+static int read_trace_fd = -1;
+static u64 read_sequence;
+static void trace_rom_read(u64 id, u64 pos, u64 bytes, u64 phase) {
+    if (read_trace_fd < 0) return;
+    const u64 record[] = {id, GetTickCount64(), pos, bytes, phase};
+    (void)write(read_trace_fd, record, sizeof record);
+}
+#endif
 static void rom_open(void) {
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    read_trace_fd = open(SSBU_GAME_DATA_DIRECTORY "/rom-reads.bin", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+#endif
     char cfg[1024], path[1024];
     snprintf(cfg, sizeof cfg, "%s/romfs.cfg", rt_data_dir);
     FILE *f = fopen(cfg, "r");
@@ -791,7 +815,11 @@ static SaveLock lock_saves(const char *root) {   /* (flock: the shim's objects h
 }
 static int saves_locked(SaveLock fd) { return fd >= 0; }
 static void unlock_saves(SaveLock fd) { if (fd >= 0) close(fd); }
+#ifdef __ORBIS__   /* (one game at a time: any other process of it has ended) */
+static int pid_alive(DWORD pid) { return pid == GetCurrentProcessId(); }
+#else
 static int pid_alive(DWORD pid) { return pid && pid <= 0x7FFFFFFF && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+#endif
 /* The names in a folder: POSIX makes them durable only so. 0 if that failed (an I/O error). Some
  * file systems cannot flush a folder at all (EINVAL, ENOTSUP, ENOSYS: some network and FUSE
  * ones): there the save goes on as it did before folders were flushed, with no promise about a
@@ -800,6 +828,13 @@ static int flush_dir(const char *path) {
     static int unflushable_said;
     char unix_path[1024];
     int fd = open(rt_unix_path(path, unix_path, sizeof unix_path), O_RDONLY | O_CLOEXEC), r = -1;
+#ifdef SSBU_PS5   /* (a system that will not open a folder cannot flush one either: as EINVAL below) */
+    if (fd < 0 && errno != ENOENT && errno != EIO) {
+        if (!__atomic_exchange_n(&unflushable_said, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[fs] %s: this system cannot open a folder to flush it (errno %d); saves go on without it\n", path, errno);
+        return 1;
+    }
+#endif
     if (fd < 0) { SetLastError(rt_win32_error(errno)); return 0; }
 #ifdef __APPLE__
     if ((r = fcntl(fd, F_FULLFSYNC)))   /* (fsync leaves it in the drive's cache) */
@@ -807,6 +842,9 @@ static int flush_dir(const char *path) {
         r = fsync(fd);
     int err = errno;
     close(fd);
+#ifdef __ORBIS__   /* (which error the console gives for a folder is not known: all but an I/O error are "cannot") */
+    if (r && err != EIO) err = ENOTSUP;
+#endif
     if (r && (err == EINVAL || err == ENOTSUP || err == ENOSYS)) {
         if (!__atomic_exchange_n(&unflushable_said, 1, __ATOMIC_RELAXED))
             fprintf(stderr, "[fs] %s: this file system cannot flush a folder (errno %d); saves go on without it\n", path, err);
@@ -1313,9 +1351,10 @@ static u32 journal_commit(struct Mount *m) {
     SetLastError(move_error);
     if (!ok) {   /* not decided: the committed save is as it was */
         fprintf(stderr, "[fs] commit of %s failed before it was decided (error %lu)\n", m->root, (unsigned long)GetLastError());
+        u32 r = write_failure(R_HOST_FAILURE);
         DeleteFileA(journal);
         unlock_saves(l);
-        return R_HOST_FAILURE;
+        return r;
     }
     crash_point();   /* (decided) */
     m->pending = 1;
@@ -1373,7 +1412,7 @@ static u32 save_open(struct Mount *m, const char *rest, Handle *h) {
         join(w, sizeof w, m->work, rel);
         if (strcmp(w, path)) {
             make_parents(w);
-            if (!copy_file(path, w)) return R_HOST_FAILURE;
+            if (!copy_file(path, w)) return write_failure(R_HOST_FAILURE);
             snprintf(path, sizeof path, "%s", w);
         }
     }
@@ -1389,9 +1428,9 @@ static u32 save_create(struct Mount *m, const char *rest, i64 size, int dir) {
     if (!view_parent_is_dir(m, rel)) return R_PATH_NOT_FOUND;
     join(path, sizeof path, m->work, rel);
     make_parents(path);
-    if (dir) return CreateDirectoryA(path, NULL) ? 0 : R_HOST_FAILURE;
+    if (dir) return CreateDirectoryA(path, NULL) ? 0 : write_failure(R_HOST_FAILURE);
     HANDLE f = CreateFileA(path, GENERIC_WRITE, SHARE_ALL, NULL, CREATE_NEW, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return R_HOST_FAILURE;
+    if (f == INVALID_HANDLE_VALUE) return write_failure(R_HOST_FAILURE);
     LARGE_INTEGER s;
     s.QuadPart = size;
     SetFilePointerEx(f, s, NULL, FILE_BEGIN);
@@ -1494,7 +1533,11 @@ HLE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
     u64 uid[2] = {ld64(c->x[1]), ld64(c->x[1] + 8)};
     account_save_id(uid);   /* (a netplay install's own id keeps the usual save) */
     snprintf(leaf, sizeof leaf, "save/%016llx%016llx", uid[0], uid[1]);
-    c->x[0] = journal_mount(P(char, c->x[0]), data_root(root, sizeof root, leaf));
+    const char *name = P(char, c->x[0]);
+    c->x[0] = journal_mount(name, data_root(root, sizeof root, leaf));
+    DWORD a = GetFileAttributesA(root);   /* (in the log: a save that cannot be reached loses everything quietly) */
+    fprintf(stderr, "[fs] save data %s: in %s, %s\n", name, root,
+            !c->x[0] && a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? "ready" : "NOT reachable: nothing will be saved");
 }
 HLE(_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE) { ready(); c->x[0] = 0; }
 HLE(_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE) { ready(); c->x[0] = 1; }
@@ -1603,10 +1646,20 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
             h.offset = rom.data;
             h.size = 0;
         } else {
-            if (!rom_lookup(rest, &d, &f) || f == NONE) { c->x[0] = R_PATH_NOT_FOUND; return; }
+            if (!rom_lookup(rest, &d, &f) || f == NONE) {
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+                fprintf(stderr, "[romfs] missing file %.512s\n", rest);
+#endif
+                c->x[0] = R_PATH_NOT_FOUND;
+                return;
+            }
             if (mode & OPEN_WRITE) { c->x[0] = R_UNSUPPORTED; return; }
             h.offset = rom.data + rom_file(f)->offset;
             h.size = rom_file(f)->size;
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+            fprintf(stderr, "[romfs] opened %.512s at %llu, %llu bytes\n", rest,
+                    (unsigned long long)h.offset, (unsigned long long)h.size);
+#endif
         }
     } else if (m->kind == M_ARC) {
         if (mode != OPEN_READ || *rest != '/') { c->x[0] = mode != OPEN_READ ? R_UNSUPPORTED : R_PATH_NOT_FOUND; return; }
@@ -1678,7 +1731,25 @@ static u64 read_at(Handle *h, i64 offset, void *buf, u64 size) {
     if (offset < 0 || (u64)offset > total) return ~0ull;
     if (size > total - (u64)offset) size = total - (u64)offset;
     if (!size) return 0;
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    u64 id = 0;
+    if (!h->host) {
+        id = __atomic_add_fetch(&read_sequence, 1, __ATOMIC_RELAXED);
+        trace_rom_read(id, h->offset + (u64)offset, size, 0);
+#ifndef PS5_NO_SCENE_WARM   /* (data.arc: the one file over 4 GB. What is loaded now says which shaders come: gpu_scene_warm.h) */
+        extern void gfx_rom_read(u64 pos, u64 size);
+        if (total >> 32) gfx_rom_read((u64)offset, size);
+#endif
+    }
+#endif
     int ok = h->host ? pread_all(h->host, (u64)offset, buf, size) : rom_read(h->offset + (u64)offset, buf, size);
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    if (!h->host) trace_rom_read(id, h->offset + (u64)offset, size, ok ? 1 : 2);
+#endif
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    if (!ok) fprintf(stderr, "[fs] read failed: host=%d base=%llu offset=%lld bytes=%llu\n",
+                     h->host != NULL, (unsigned long long)h->offset, (long long)offset, (unsigned long long)size);
+#endif
     if (ok && h->system_save) system_save_language(total, offset, buf, size);
     /* Costume inference reads headers, not pixels: only a full load needs a snapshot. */
     if (ok && offset == 0 && size == total && h->texture_path[0]) mod_refresh_file_opened(h->texture_path);
@@ -1717,7 +1788,7 @@ HLE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {   /* (hand
     o.OffsetHigh = (DWORD)(c->x[1] >> 32);
     DWORD put = 0;
     WriteFile(h->host, P(void, c->x[2]), (DWORD)c->x[3], &put, &o);
-    c->x[0] = put == (DWORD)c->x[3] ? 0 : R_OUT_OF_RANGE;
+    c->x[0] = put == (DWORD)c->x[3] ? 0 : write_failure(R_OUT_OF_RANGE);
 }
 HLE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
     Handle *h = get_handle(c->x[1]);
@@ -1767,7 +1838,7 @@ HLE(_ZN2nn2fs10CreateFileEPKcl) {   /* (path, size) */
     char path[1024];
     host_path(path, sizeof path, m, rest);
     HANDLE f = CreateFileA(path, GENERIC_WRITE, SHARE_ALL, NULL, CREATE_NEW, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { c->x[0] = GetLastError() == ERROR_FILE_EXISTS ? R_PATH_EXISTS : R_PATH_NOT_FOUND; return; }
+    if (f == INVALID_HANDLE_VALUE) { c->x[0] = GetLastError() == ERROR_FILE_EXISTS ? R_PATH_EXISTS : GetLastError() == ERROR_DISK_FULL ? write_failure(R_PATH_NOT_FOUND) : R_PATH_NOT_FOUND; return; }
     LARGE_INTEGER size;
     size.QuadPart = (i64)c->x[1];
     SetFilePointerEx(f, size, NULL, FILE_BEGIN);

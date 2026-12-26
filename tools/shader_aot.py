@@ -143,27 +143,34 @@ def read_retried(arc, off, size, pause=0.5):
 HEADER_START = re.compile(rb"\x61[\x04\x44\x84\xc4]|\x62[\x14\x54\x94\xd4]")
 
 
-def add_file(programs, ids, data, step, start):
+def add_file(programs, ids, data, step, start, two_sets=False):
     """The programs in one file's bytes (at start + a multiple of step) into programs/ids, each
     pixel program paired with every vertex program of the file: the one before it is right for
     only about 60 % of the cache's pairs, the file's for about 95 % (the game has only a few dozen
-    distinct vertex output masks, so this stays small)."""
+    distinct vertex output masks, so this stays small).
+    two_sets (the shader databases, whose programs start at 0 or 8 modulo 16): when a file has both,
+    the pairings among the 16-byte ones alone are kept as well as the full set's. Adding a vertex
+    program to an otherwise unpaired pixel program would remove its inferred input mask."""
     mv = memoryview(data)
     at = [k for k in (m.start() for m in HEADER_START.finditer(data))
           if k >= start and (k - start) % step == 0 and k < len(data) - 0x60 and is_header(int.from_bytes(mv[k:k + 4], "little"))]
-    here = ([], [])
-    for j, k in enumerate(at):
-        end = min(len(data), k + MAX_PROGRAM, at[j + 1] if j + 1 < len(at) else len(data))
-        blob = bytes(mv[k:end])
-        stage = 0 if blob[0] & 0x1F == 1 else 1
-        key = hashlib.blake2b(blob, digest_size=16).digest()
-        pid = ids.get(key)
-        if pid is None:
-            pid = ids[key] = len(programs)
-            programs.append([stage, blob, set()])
-        here[stage].append(pid)
-    for pid in here[1]:
-        programs[pid][2].update(here[0])
+    groups = [(0, at)]
+    if two_sets and any(k % 16 for k in at):
+        groups = [(0, [k for k in at if not k % 16]), (1, at)]
+    for group, offsets in groups:
+        here = ([], [])
+        for j, k in enumerate(offsets):
+            end = min(len(data), k + MAX_PROGRAM, offsets[j + 1] if j + 1 < len(offsets) else len(data))
+            blob = bytes(mv[k:end])
+            stage = 0 if blob[0] & 0x1F == 1 else 1
+            key = (group, hashlib.blake2b(blob, digest_size=16).digest())
+            pid = ids.get(key)
+            if pid is None:
+                pid = ids[key] = len(programs)
+                programs.append([stage, blob, set()])
+            here[stage].append(pid)
+        for pid in here[1]:
+            programs[pid][2].update(here[0])
 
 
 MODULES = ("main", "sdk", "subsdk0")
@@ -231,7 +238,7 @@ def find_programs(arc, read_errors=None, pause=0.5, modules=(), progress=None):
                 tick()
                 continue
         step, start = (8, 0) if ext == "nushdb" else (256, 0x30)
-        add_file(programs, ids, data, step, start)
+        add_file(programs, ids, data, step, start, two_sets=ext == "nushdb")
         tick()
     return programs, unread
 

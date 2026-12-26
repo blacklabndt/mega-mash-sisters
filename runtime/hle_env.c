@@ -104,9 +104,31 @@ HLE(_ZN2nn2oe31LeaveExitRequestHandlingSectionEv) { (void)c; }
 HLE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb) { (void)c; }
 
 /* ---- nn::time -------------------------------------------------------------------- */
+#if defined SSBU_PS5 && !defined PS5_NO_BUG58A
+#define BUG58A 1
+#endif
+#ifdef BUG58A   /* The steady clock goes on across launches: the wall clock at launch plus the time since. The game keeps
+                 * snapshots of it in its data and restarts a timer whose span comes out negative. (source 01: the clock that
+                 * restarted at 1,000,000 s) */
+static const u8 STEADY_SOURCE[16] = {0x53, 0x53, 0x42, 0x55, 0x2D, 0x6E, 0x61, 0x74, 0x69, 0x76, 0x65, 0x2D, 0x63, 0x6C, 0x6B, 0x02};
+static i64 steady_seconds(void) {
+    static i64 base58;
+    i64 since = (i64)(rt_now_ns() / 1000000000ull), base = __atomic_load_n(&base58, __ATOMIC_ACQUIRE);
+    if (!base) {
+        i64 made = (i64)time(NULL) - since;
+        if (made <= 0) made = 1000000;
+        if (__atomic_compare_exchange_n(&base58, &base, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            base = made;
+            fprintf(stderr, "[bug58a] steady clock starts at %lld\n", (long long)(made + since));
+        }
+    }
+    return base + since;
+}
+#else
 static const u8 STEADY_SOURCE[16] = {0x53, 0x53, 0x42, 0x55, 0x2D, 0x6E, 0x61, 0x74, 0x69, 0x76, 0x65, 0x2D, 0x63, 0x6C, 0x6B, 0x01};
 
 static i64 steady_seconds(void) { return 1000000 + (i64)(rt_now_ns() / 1000000000ull); }
+#endif
 
 static void steady_point(u64 out) {   /* SteadyClockTimePoint: { s64 seconds; Uuid source } */
     st64(out, (u64)steady_seconds());
@@ -197,6 +219,13 @@ HLE(_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_) {
 }
 HLE(_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_) {   /* -> bool */
     i64 a = (i64)ld64(c->x[1] + 0x90), b = (i64)ld64(c->x[2] + 0x90);
+#ifdef BUG58A   /* (snapshots of different clocks are compared by their network times, as the SDK does) */
+    int same58 = !memcmp(P(void, c->x[1] + 0x98), P(void, c->x[2] + 0x98), 16);
+    if (!same58) { a = (i64)ld64(c->x[1] + 0x48); b = (i64)ld64(c->x[2] + 0x48); }
+    static u32 told58;
+    if ((!same58 || b < a) && __atomic_fetch_add(&told58, 1, __ATOMIC_RELAXED) < 16)
+        fprintf(stderr, "[bug58a] span %lld s (%s)\n", (long long)(b - a), same58 ? "steady clock" : "network time: a snapshot of another clock");
+#endif
     st64(c->x[0], (u64)((b - a) * 1000000000ll));
     c->x[0] = 1;
 }

@@ -1,0 +1,8 @@
+{
+ "what": "Optimisation levels of the objects that do not follow the rule of s35_objects.py. They come near the limits of time or memory. The recorded run of 13.0.5 kept them; -O2 was tried since: g0057 took 21 seconds, g0244 took 293, g0017 did not finish in 500",
+ "levels": {
+  "main/g0017.o": "-O0",
+  "main/g0057.o": "-O1",
+  "main/g0244.o": "-O0"
+ }
+}

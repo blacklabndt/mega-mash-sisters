@@ -1336,7 +1336,16 @@ static void xinput_raw(const XPad *p, Raw *raw) {
     raw->axis[RA_RIGHT_TRIGGER] = p->rt * 32767 / 255;
 }
 
+#ifdef __ORBIS__   /* (runtime/ps4/pad.c: DualShock 4s through libScePad, as XInput pads) */
+int ps4_pad_start(void);
+DWORD ps4_pad_get_state(DWORD i, XState *out);
+DWORD ps4_pad_set_state(DWORD i, XVibration *v);
+#endif
+
 static int xinput_start(void) {
+#ifdef __ORBIS__
+    if (ps4_pad_start()) { xinput_get_state = ps4_pad_get_state; xinput_set_state = ps4_pad_set_state; }
+#endif
 #ifdef _WIN32
     HMODULE m = LoadLibraryA("xinput1_4.dll");
     if (!m) m = LoadLibraryA("xinput9_1_0.dll");

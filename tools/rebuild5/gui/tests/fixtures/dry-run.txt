@@ -1,0 +1,6 @@
+== s40_tools: up to date
+== s10_inputs: would run
+   why: not run yet
+   would read E:\my-game\base.nsp
+== s73_shader_compile: would run
+   why: not run yet

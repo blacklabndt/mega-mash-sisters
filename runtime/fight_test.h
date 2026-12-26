@@ -185,14 +185,22 @@ static inline uint64_t fixed_entropy(uint64_t n, uint64_t sub) { return fixed_mi
  * key left out keeps what it was (a list's lines add up); -1: not set. time: the time limit in
  * minutes (the match block's +0x48, in frames). tag1..tag4=<n>: the player plays with the save's
  * name tag n (1: the list's first slot, 0: none), as if picked on the select screen (#152). */
+#ifdef SSBU_AUTOTEST   /* (ps5/autotest: up to 8 players, p5..p8 as p3 and p4, and p1=cpu) */
+enum { DM_PLAYERS = 8 };
+#else
+enum { DM_PLAYERS = 4 };
+#endif
 typedef struct DebugMatch {
-    char name[4][32], stage[48];
-    int p2type, form, hazards, cpu, items, time, stock, colour[4], tag[4];
+    char name[DM_PLAYERS][32], stage[48];
+    int p2type, form, hazards, cpu, items, time, stock, colour[DM_PLAYERS], tag[DM_PLAYERS];
+#ifdef SSBU_AUTOTEST
+    int p1cpu;
+#endif
 } DebugMatch;
 static inline void dm_init(DebugMatch *m) {
     memset(m, 0, sizeof *m);
     m->p2type = m->form = m->hazards = m->cpu = m->items = m->time = m->stock = -1;
-    for (int i = 0; i < 4; i++) m->colour[i] = m->tag[i] = -1;
+    for (int i = 0; i < DM_PLAYERS; i++) m->colour[i] = m->tag[i] = -1;
 }
 static inline void dm_parse(DebugMatch *m, const char *text) {
     char buf[256];
@@ -205,9 +213,12 @@ static inline void dm_parse(DebugMatch *m, const char *text) {
         *eq = 0;
         const char *k = t, *v = eq + 1;
         if (!strcmp(k, "p2") && (!strcmp(v, "cpu") || !strcmp(v, "human"))) m->p2type = !strcmp(v, "cpu");
-        else if ((k[0] == 'p') && k[1] >= '1' && k[1] <= '4' && !k[2]) snprintf(m->name[k[1] - '1'], sizeof m->name[0], "%s", v);
-        else if (k[0] == 'c' && k[1] >= '1' && k[1] <= '4' && !k[2]) m->colour[k[1] - '1'] = atoi(v) & 7;
-        else if (!strncmp(k, "tag", 3) && k[3] >= '1' && k[3] <= '4' && !k[4]) { int t = atoi(v); m->tag[k[3] - '1'] = t < 0 || t > 60 ? 0 : t; }   /* (the list has 60 slots) */
+#ifdef SSBU_AUTOTEST
+        else if (!strcmp(k, "p1") && (!strcmp(v, "cpu") || !strcmp(v, "human"))) m->p1cpu = !strcmp(v, "cpu");
+#endif
+        else if ((k[0] == 'p') && k[1] >= '1' && k[1] <= '0' + DM_PLAYERS && !k[2]) snprintf(m->name[k[1] - '1'], sizeof m->name[0], "%s", v);
+        else if (k[0] == 'c' && k[1] >= '1' && k[1] <= '0' + DM_PLAYERS && !k[2]) m->colour[k[1] - '1'] = atoi(v) & 7;
+        else if (!strncmp(k, "tag", 3) && k[3] >= '1' && k[3] <= '0' + DM_PLAYERS && !k[4]) { int t = atoi(v); m->tag[k[3] - '1'] = t < 0 || t > 60 ? 0 : t; }   /* (the list has 60 slots) */
         else if (!strcmp(k, "stage")) snprintf(m->stage, sizeof m->stage, "%s", v);
         else if (!strcmp(k, "form")) m->form = !strcmp(v, "omega") ? 2 : !strcmp(v, "battlefield") ? 1 : 0;
         else if (!strcmp(k, "hazards")) m->hazards = !strcmp(v, "on");
@@ -232,7 +243,14 @@ static inline void dm_chara(uint8_t *st, const char *name) {
 }
 static inline uint32_t dm_player(const DebugMatch *m, int idx, uint8_t *st, uint32_t type_was, const uint8_t *p2) {
     if (m->stock > 0 && type_was != 3 && st[5] == 1) st[0xa] = (uint8_t)m->stock;
-    if ((idx == 2 || idx == 3) && m->name[idx][0] && p2) {
+#ifdef SSBU_AUTOTEST
+    if (idx == 1 && m->name[1][0] && m->p2type == 1 && type_was == 3 && p2) {   /* (the screens left no player 2: p2 is player 1's state here) */
+        memcpy(st, p2, DM_STATE);
+        st[0x90] = 1;
+        type_was = 1;
+    }
+#endif
+    if (idx >= 2 && idx < DM_PLAYERS && m->name[idx][0] && p2) {
         if (type_was == 3 || fight_get32(st + 0x78) != 1) {
             memcpy(st, p2, DM_STATE);
             fight_put32(st + 0x78, 1);
@@ -246,11 +264,14 @@ static inline uint32_t dm_player(const DebugMatch *m, int idx, uint8_t *st, uint
     if (idx >= 0 && idx < 2 && m->name[idx][0] && type_was != 3) {
         dm_chara(st, m->name[idx]);
         if (idx == 1 && m->p2type >= 0) fight_put32(st + 0x78, (uint32_t)m->p2type);
+#ifdef SSBU_AUTOTEST
+        if (idx == 0 && m->p1cpu) { fight_put32(st + 0x78, 1); st[0x450] = 0; }
+#endif
         if (m->cpu > 0 && fight_get32(st + 0x78) == 1) { st[0x91] = (uint8_t)m->cpu; fight_put32(st + 0x224, 0xffffffffu); }
     }
-    if (idx >= 0 && idx < 4 && m->colour[idx] >= 0 && type_was != 3) st[0x90] = (uint8_t)m->colour[idx];
+    if (idx >= 0 && idx < DM_PLAYERS && m->colour[idx] >= 0 && type_was != 3) st[0x90] = (uint8_t)m->colour[idx];
     /* (a name tag: + 0x214 the tag's slot + 1, + 0x450 a human's panel - a CPU's 0 leaves the tag unused, and stays so: hle_rb_core.c) */
-    if (idx >= 0 && idx < 4 && m->tag[idx] >= 0 && type_was != 3) {
+    if (idx >= 0 && idx < DM_PLAYERS && m->tag[idx] >= 0 && type_was != 3) {
         fight_put32(st + 0x214, (uint32_t)m->tag[idx]);
         if (m->tag[idx] && fight_get32(st + 0x78) == 0) st[0x450] = 1;
     }

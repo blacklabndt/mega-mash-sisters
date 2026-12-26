@@ -22,6 +22,7 @@
 #include "pad.h"
 #include "gpu_shader.h"
 #include "gpu_shader_cache.h"
+#include "dxbc_valid.h"
 #include "gpu_texture.h"
 #include "gpu_watch.h"
 #include "gpu_window.h"
@@ -29,6 +30,9 @@
 #include <ctype.h>
 #include <math.h>
 #include <d3d11.h>
+#ifdef PS5_PARAMS_RING
+#include <d3d11_1.h>
+#endif
 #include <d3dcompiler.h>
 #include <dxgi1_5.h>
 #include <dxgi1_6.h>
@@ -63,6 +67,21 @@ static u32 final_w, final_h;
 static ID3D11VertexShader *blit_vs;
 static ID3D11PixelShader *blit_ps, *blit2d_ps, *blit_alpha_ps, *decode_ps, *down_ps;
 static ID3D11Buffer *down_cb;
+/* FSR 1 (display.ini upscaler = fsr): a picture smaller than its place (render scale below 1) upscaled into
+ * upscale_tex, its place's size, then sharpened into the window (see FSR_HLSL) */
+static ID3D11PixelShader *easu_ps, *rcas_ps;
+static ID3D11Buffer *fsr_cb;
+static int fsr_selected(void) {
+#ifdef SSBU_TEST_FSR_SPATIAL
+    return 1;
+#else
+    return display_upscaler() == UPSCALE_FSR;
+#endif
+}
+static ID3D11Texture2D *upscale_tex;
+static ID3D11RenderTargetView *upscale_rtv;
+static ID3D11ShaderResourceView *upscale_srv;
+static u32 upscale_w, upscale_h;
 static ID3D11SamplerState *linear_sampler;
 static CRITICAL_SECTION lock;
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
@@ -290,6 +309,17 @@ static int scale_skipped(u32 w, u32 h) {
  * shape), at a present: render targets are made again at it. */
 static float scale_wanted(void) {
     float scale = display_render_scale();
+#ifdef SSBU_TEST_1440   /* (the port's test builds: a fixed scale) */
+#if defined(SSBU_TEST_FSR_SPATIAL)
+    scale = 4.0f / 3.0f;
+#elif defined(SSBU_TEST_NATIVE_4K)
+    scale = 2.0f;
+#elif defined(SSBU_TEST_BASELINE_1080)
+    scale = 1.0f;
+#else
+    scale = 4.0f / 3.0f;
+#endif
+#endif
     DXGI_SWAP_CHAIN_DESC1 scd;
     if (scale == 0 && display_window_sizing() && render_scale > 0) return render_scale;   /* (auto: once the drag ends) */
     if (scale == 0) {
@@ -406,6 +436,23 @@ static int make_final(u32 w, u32 h) {
     return 1;
 }
 
+/* FSR's upscaled picture at w x h (the picture's place in the window), made again when that changes */
+static int make_upscale(u32 w, u32 h) {
+    if (upscale_tex && upscale_w == w && upscale_h == h) return 1;
+    ID3D11Texture2D *tex;
+    ID3D11RenderTargetView *rtv;
+    D3D11_TEXTURE2D_DESC td = {w, h, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D11_USAGE_DEFAULT,
+                               D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    if (FAILED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &tex))) return 0;
+    if (FAILED(ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)tex, NULL, &rtv))) { ID3D11Texture2D_Release(tex); return 0; }
+    ID3D11ShaderResourceView *srv = make_srv(tex, DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (!srv) { ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(tex); return 0; }
+    if (upscale_tex) { bury(upscale_rtv); bury(upscale_srv); bury(upscale_tex); }
+    upscale_tex = tex; upscale_rtv = rtv; upscale_srv = srv;
+    upscale_w = w; upscale_h = h;
+    return 1;
+}
+
 static ID3DBlob *compile_hlsl(const char *src, const char *entry, const char *target) {
     ID3DBlob *code = NULL, *errors = NULL;
     if (FAILED(D3DCompile(src, strlen(src), NULL, NULL, NULL, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &errors))) {
@@ -414,6 +461,20 @@ static ID3DBlob *compile_hlsl(const char *src, const char *entry, const char *ta
     }
     if (errors) ID3D10Blob_Release(errors);
     return code;
+}
+
+/* A pixel shader of an optional feature: NULL (and the compiler's complaint in the log) where it does not compile. */
+static ID3D11PixelShader *try_pixel_shader(const char *src, const char *entry) {
+    ID3DBlob *code = NULL, *errors = NULL;
+    ID3D11PixelShader *ps = NULL;
+    if (FAILED(D3DCompile(src, strlen(src), NULL, NULL, NULL, entry, "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &errors)) ||
+        FAILED(ID3D11Device_CreatePixelShader(dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &ps))) {
+        fprintf(stderr, "[gfx] shader %s did not compile: %s\n", entry, errors ? (char *)ID3D10Blob_GetBufferPointer(errors) : "(the driver refused it)");
+        ps = NULL;
+    }
+    if (code) ID3D10Blob_Release(code);
+    if (errors) ID3D10Blob_Release(errors);
+    return ps;
 }
 
 static const char BLIT_HLSL[] =
@@ -443,9 +504,97 @@ static const char DECODE_HLSL[] =
     "struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "float4 main(V i) : SV_Target { return src.Load(int4(int2(i.pos.xy), 0, 0)); }\n";
 
+/* FSR 1 - AMD FidelityFX Super Resolution 1.0 (ffx_fsr1.h, MIT license): its edge-adaptive upscale (EASU) and
+ * its robust contrast-adaptive sharpening (RCAS), the 32-bit float paths, with a texel load for each of EASU's
+ * twelve taps in place of its gathers, and RCAS's limits kept from dividing by zero. Both work on the picture's
+ * bytes as they are: sRGB-encoded, the perceptual space FSR is made for. */
+static const char FSR_HLSL[] =
+    "Texture2D<float4> fsr_in : register(t0);\n"
+    "struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    /* easu0: the output pixel to input position scale xy and offset zw (FsrEasuCon's con0); easu_max: the
+     * input's last texel. rcas0.x: the sharpening, exp2(-stops); rcas_max: the upscaled picture's last texel
+     * xy, and its place's origin in the window zw */
+    "cbuffer F : register(b4) { float4 easu0; int4 easu_max; float4 rcas0; int4 rcas_max; };\n"
+    "float3 fsr_load(int2 p, int2 last) { return fsr_in.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb; }\n"
+    "float rcp_lo(float a) { return asfloat(0x7ef07ebbu - asuint(a)); }\n"
+    "float rsq_lo(float a) { return asfloat(0x5f347d74u - (asuint(a) >> 1)); }\n"
+    "float rcp_med(float a) { float b = asfloat(0x7ef19fffu - asuint(a)); return b * (-b * a + 2.0); }\n"
+    "float luma2(float3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
+    "void easu_set(inout float2 dir, inout float len, float w, float lA, float lB, float lC, float lD, float lE) {\n"
+    "  float lenX = rcp_lo(max(abs(lD - lC), abs(lC - lB))); float dirX = lD - lB;\n"
+    "  dir.x += dirX * w; lenX = saturate(abs(dirX) * lenX); len += lenX * lenX * w;\n"
+    "  float lenY = rcp_lo(max(abs(lE - lC), abs(lC - lA))); float dirY = lE - lA;\n"
+    "  dir.y += dirY * w; lenY = saturate(abs(dirY) * lenY); len += lenY * lenY * w; }\n"
+    "void easu_tap(inout float3 aC, inout float aW, float2 off, float2 dir, float2 len, float lob, float clp, float3 c) {\n"
+    "  float2 v = float2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len;\n"
+    "  float d2 = min(v.x * v.x + v.y * v.y, clp);\n"
+    "  float wB = 2.0 / 5.0 * d2 - 1.0, wA = lob * d2 - 1.0;\n"
+    "  wB *= wB; wA *= wA; wB = 25.0 / 16.0 * wB - (25.0 / 16.0 - 1.0);\n"
+    "  float w = wB * wA; aC += c * w; aW += w; }\n"
+    /* EASU: the twelve texels around the output pixel's place in the picture -   b c
+     * the four nearest (f g j k) give the edge's direction and length,          e f g h
+     * the twelve a Lanczos-like kernel stretched along it                         i j k l
+     *                                                                               n o */
+    "float4 easu(V i) : SV_Target {\n"
+    "  float2 pp = floor(i.pos.xy) * easu0.xy + easu0.zw, fp = floor(pp); pp -= fp;\n"
+    "  int2 f = int2(fp), m = easu_max.xy;\n"
+    "  float3 b = fsr_load(f + int2(0, -1), m), c = fsr_load(f + int2(1, -1), m);\n"
+    "  float3 e = fsr_load(f + int2(-1, 0), m), F = fsr_load(f, m), g = fsr_load(f + int2(1, 0), m), h = fsr_load(f + int2(2, 0), m);\n"
+    "  float3 I = fsr_load(f + int2(-1, 1), m), j = fsr_load(f + int2(0, 1), m), k = fsr_load(f + int2(1, 1), m), l = fsr_load(f + int2(2, 1), m);\n"
+    "  float3 n = fsr_load(f + int2(0, 2), m), o = fsr_load(f + int2(1, 2), m);\n"
+    "  float bL = luma2(b), cL = luma2(c), eL = luma2(e), fL = luma2(F), gL = luma2(g), hL = luma2(h);\n"
+    "  float iL = luma2(I), jL = luma2(j), kL = luma2(k), lL = luma2(l), nL = luma2(n), oL = luma2(o);\n"
+    "  float2 dir = 0; float len = 0;\n"
+    "  easu_set(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+    "  easu_set(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n"
+    "  easu_set(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n"
+    "  easu_set(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);\n"
+    "  float dirR = dir.x * dir.x + dir.y * dir.y; bool zro = dirR < 1.0 / 32768.0;\n"
+    "  dirR = zro ? 1.0 : rsq_lo(dirR); dir.x = zro ? 1.0 : dir.x; dir *= dirR;\n"
+    "  len = len * 0.5; len *= len;\n"
+    "  float stretch = (dir.x * dir.x + dir.y * dir.y) * rcp_lo(max(abs(dir.x), abs(dir.y)));\n"
+    "  float2 len2 = float2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+    "  float lob = 0.5 + (1.0 / 4.0 - 0.04 - 0.5) * len, clp = rcp_lo(lob);\n"
+    "  float3 aC = 0; float aW = 0;\n"
+    "  easu_tap(aC, aW, float2(0, -1) - pp, dir, len2, lob, clp, b);\n"
+    "  easu_tap(aC, aW, float2(1, -1) - pp, dir, len2, lob, clp, c);\n"
+    "  easu_tap(aC, aW, float2(-1, 1) - pp, dir, len2, lob, clp, I);\n"
+    "  easu_tap(aC, aW, float2(0, 1) - pp, dir, len2, lob, clp, j);\n"
+    "  easu_tap(aC, aW, float2(0, 0) - pp, dir, len2, lob, clp, F);\n"
+    "  easu_tap(aC, aW, float2(-1, 0) - pp, dir, len2, lob, clp, e);\n"
+    "  easu_tap(aC, aW, float2(1, 1) - pp, dir, len2, lob, clp, k);\n"
+    "  easu_tap(aC, aW, float2(2, 1) - pp, dir, len2, lob, clp, l);\n"
+    "  easu_tap(aC, aW, float2(2, 0) - pp, dir, len2, lob, clp, h);\n"
+    "  easu_tap(aC, aW, float2(1, 0) - pp, dir, len2, lob, clp, g);\n"
+    "  easu_tap(aC, aW, float2(1, 2) - pp, dir, len2, lob, clp, o);\n"
+    "  easu_tap(aC, aW, float2(0, 2) - pp, dir, len2, lob, clp, n);\n"
+    "  float3 mn = min(min(F, g), min(j, k)), mx = max(max(F, g), max(j, k));\n"
+    "  return float4(min(mx, max(mn, aC / aW)), 1); }\n"
+    /* RCAS: the cross of five pixels around each; the sharpening lobe as strong as it can be without
+     * clipping, at most FSR_RCAS_LIMIT (no denoise) */
+    "float4 rcas(V i) : SV_Target {\n"
+    "  int2 p = int2(i.pos.xy) - rcas_max.zw, m = rcas_max.xy;\n"
+    "  float3 b = fsr_load(p + int2(0, -1), m), d = fsr_load(p + int2(-1, 0), m), e = fsr_load(p, m);\n"
+    "  float3 f = fsr_load(p + int2(1, 0), m), h = fsr_load(p + int2(0, 1), m);\n"
+    "  float3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+    "  float3 hitMin = min(mn4, e) / max(4.0 * mx4, 1.0 / 65536.0);\n"
+    "  float3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1.0 / 65536.0);\n"
+    "  float3 lobe3 = max(-hitMin, hitMax);\n"
+    "  float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * rcas0.x;\n"
+    "  float rcpL = rcp_med(4.0 * lobe + 1.0);\n"
+    "  return float4((lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpL, 1); }\n";
+
 static void start_compilers(void);                 /* (see "shaders") */
 static DWORD WINAPI prewarm_main(void *unused);
-static volatile LONG prewarm_listed = 2;   /* 0 listing the cache (prewarm_main), 1 queued, 2 none: the first present waits for 0 and 1 (prewarm_gate) */
+static void pack_open(void);
+static void used_open(void);
+#if defined(SSBU_PS5) && !defined(PS5_NO_SCENE_WARM)
+#define SCENE_WARM 1   /* a match's shaders made while it loads (gpu_scene_warm.h) */
+static void scene_open(void);
+static void scene_threads(void);
+#endif
+static u32 used_loaded, pack_count;
+static volatile LONG prewarm_listed = 2;  /* 0 listing the cache (prewarm_main), 1 queued, 2 none: the first present waits for 0 and 1 (prewarm_gate) */
 static int warm_mode;                              /* (see "first draws") 0 off, 1 the warm after the game, 2 also at start */
 static LUID warm_adapter;
 static void warm_start(void);
@@ -735,6 +884,9 @@ static void debug_messages(void) {
 static void debug_messages(void) {}
 #endif
 
+#if defined(SCENE_WARM) && !defined(PS5_NO_PREPARE)
+static void prepare_run(void);
+#endif
 static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&lock);
@@ -748,7 +900,7 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
      * compile for it, and its workers on every core left a 4-core laptop's start nothing: it stopped
      * after "drawing with", before the built-in shaders were compiled) */
     game_mutex = CreateMutexA(NULL, FALSE, WARM_GAME);
-#else
+#elif !defined(__ORBIS__)
     game_lock_take();   /* (the same for Linux: WARM_GAME_LOCK) */
 #endif
     gfx_renderer_start(window);   /* (display.ini's renderer: this one draws unless another can: gpu_renderer.c) */
@@ -914,6 +1066,7 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     D3D11_BUFFER_DESC dcb = {32, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     ID3D11Device_CreateBuffer(dev, &dcb, NULL, &down_cb);
     render_scale = scale_wanted();
+    DXGI_SWAP_CHAIN_DESC1 scd;
     u32 pw, ph;
     scaled_size(1920, 1080, &pw, &ph);
     if (!make_final(pw, ph)) {
@@ -923,7 +1076,30 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
     if (pw != 1920 || ph != 1080)
         fprintf(stderr, "[gfx] render scale %.3g%s: the game's 1920x1080 drawn at %ux%u\n", render_scale,
                 display_render_scale() == 0 ? " (auto)" : "", pw, ph);
+    unsigned fx, fy, fw = 0, fh = 0;
+    if (SUCCEEDED(IDXGISwapChain1_GetDesc1(swapchain, &scd)))
+        display_fit(scd.Width, scd.Height, &fx, &fy, &fw, &fh);
+    if (render_scale < 1.0f || pw < fw || ph < fh) {
+        u64 t0 = rt_clock_ns();
+        easu_ps = try_pixel_shader(FSR_HLSL, "easu");
+        rcas_ps = easu_ps ? try_pixel_shader(FSR_HLSL, "rcas") : NULL;
+        D3D11_BUFFER_DESC fcb = {64, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        if (rcas_ps && FAILED(ID3D11Device_CreateBuffer(dev, &fcb, NULL, &fsr_cb))) fsr_cb = NULL;
+        fprintf(stderr, "[gfx] FSR 1 %s (%.1f s); upscaler now %s\n", fsr_cb ? "ready" : "not available: stretched bilinear",
+                (rt_clock_ns() - t0) / 1e9, fsr_selected() && fsr_cb ? "FSR 1" : "bilinear");
+    }
+    pack_open();
+    if (pack_count) used_open();
+#ifdef SCENE_WARM
+    scene_open();
+#ifndef PS5_NO_PREPARE
+    prepare_run();   /* (gpu_prepare.h: the first start's wait, before any other thread compiles) */
+#endif
+#endif
     start_compilers();
+#ifdef SCENE_WARM
+    scene_threads();
+#endif
     if (warm_mode) warm_start();
     /* The prewarm is for a driver that compiles a shader when it is created (NVIDIA's Direct3D:
      * 190 ms at first use). DXVK makes a Vulkan pipeline library per shader on its own workers
@@ -931,9 +1107,17 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *c) {
      * frame waited behind them (5,948 shaders: 600 CPU-seconds, no frame for over 30 s). With the
      * ahead-of-time cache drawn once (Prepare Shaders), DXVK's shader cache holds every program's
      * IR, so a prewarm job is a quick IR load: it is on by default now, DXVK included. Its budget
-     * keeps it from making every program of a full cache (a third of the PC's memory). */
+     * keeps it from making every program of a full cache (a third of the PC's memory).
+     * The consoles have no such pass: there it is on only with a pack and its used list (DXVK makes each shader's
+     * library on the thread creating it, and only the programs played here before are made, the newest 3000:
+     * SSBU_SHADER_PREWARM_MAX). */
     const char *prewarm = getenv("SSBU_SHADER_PREWARM");
-    if (prewarm ? atoi(prewarm) != 0 : 1) {   /* (on by default, DXVK included: see above) */
+#ifdef __ORBIS__
+    const int prewarm_default = used_loaded != 0;
+#else
+    const int prewarm_default = 1;   /* (on by default, DXVK included: see above) */
+#endif
+    if (prewarm ? atoi(prewarm) != 0 : prewarm_default) {
         prewarm_listed = 0;
         HANDLE t = CreateThread(NULL, 0, prewarm_main, NULL, 0, NULL);
         if (t) CloseHandle(t); else prewarm_listed = 2;
@@ -959,12 +1143,54 @@ static volatile DWORD last_enter_thread;
 DWORD d3d11_lock_owner(void) { return ready ? (DWORD)(uintptr_t)lock.OwningThread : 0; }
 DWORD d3d11_last_enter_thread(void) { return last_enter_thread; }
 
+#ifdef SSBU_TEST_COST
+static const char *cost_held_by, *cost_longest_by = "none";
+static u64 cost_longest_ns;
+static u64 section_start, section_max, peak_section;
+static const char *section_name, *section_worst, *peak_name="none";
+#ifdef PS5_FRAME_GEN
+#include "ps5/fg/trace.h"
+#endif
+static inline void cost_step(const char *next) {
+    u64 now=rt_clock_ns();
+#ifdef PS5_FRAME_GEN
+    if (section_start && now >= section_start) TRACE_STAGE(section_name, now - section_start);
+#endif
+    if (now-section_start>section_max) {
+        section_max=now-section_start;
+        section_worst=section_name;
+    }
+    section_start=now;
+    section_name=next;
+}
+static int enter_named(const char *owner) {
+#else
 static int enter(void) {
+#endif
     InitOnceExecuteOnce(&once, init, NULL, NULL);
     if (!ready) return 0;
+#ifdef PS5_FRAME_GEN
+    TRACE_JOB(request);
+#endif
     EnterCriticalSection(&lock);
+#ifdef PS5_FRAME_GEN
+    TRACE_JOB(locked);
+#endif
     last_enter_thread = GetCurrentThreadId();
-    if (!enter_depth++) enter_t0 = rt_clock_ns();
+#ifdef SSBU_TEST_COST
+    if (!enter_depth) {
+        cost_held_by = owner;
+        section_max=0;
+        section_name=section_worst="start";
+    }
+#define enter() enter_named(__func__)
+#endif
+    if (!enter_depth++) {
+        enter_t0 = rt_clock_ns();
+#ifdef SSBU_TEST_COST
+        section_start=enter_t0;
+#endif
+    }
     return 1;
 }
 
@@ -974,10 +1200,37 @@ typedef struct Span { u64 lo, hi; } Span;
 static Span unmapped_va, unmapped_guest;
 static void forget_unmapped(void);
 
+#ifdef PS5_FRAME_GEN
+#include "ps5/fg/lock.h"
+#endif
 static void leave(void) {
+#ifdef PS5_FRAME_GEN
+    int outermost = enter_depth == 1;
+    unsigned times = 0;
+    QTiming queue_times[2];
+#endif
     if (enter_depth == 1 && (unmapped_va.hi || unmapped_guest.hi)) forget_unmapped();
-    if (!--enter_depth) gfx_stat_busy_ns += rt_clock_ns() - enter_t0;
+    if (!--enter_depth) {
+        u64 elapsed = rt_clock_ns() - enter_t0;
+        gfx_stat_busy_ns += elapsed;
+#ifdef PS5_FRAME_GEN
+        fg_lock_held(elapsed);
+        times = fg_lock_times(queue_times);
+#endif
+#ifdef SSBU_TEST_COST
+        if (cost_held_by && elapsed > cost_longest_ns) {
+            cost_longest_ns = elapsed;
+            cost_longest_by = cost_held_by;
+            cost_step("end");
+            peak_section=section_max;
+            peak_name=section_worst;
+        }
+#endif
+    }
     LeaveCriticalSection(&lock);
+#ifdef PS5_FRAME_GEN
+    if (outermost) fg_lock_left(times, queue_times);
+#endif
 }
 
 static float f32_of(u32 bits) { float f; memcpy(&f, &bits, 4); return f; }
@@ -991,6 +1244,157 @@ static void forget_draw_state(void);
 static int draw_logging;   /* (below) */
 static void note_sampled(Surface *s);   /* (F4, below) */
 static void save_sampled(void);
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG55S)
+/* BUG55S: state no draw takes into account (diagnostic) */
+enum { S55_ZCLAMP, S55_LOGIC, S55_BOUNDS, S55_COND, S55_NORASTER, S55_CLIPDIST, S55_COMMONMASK, S55_LAYER, S55_MSAA, S55_STAGES, S55_POINT,
+       S55_RESTART, S55_TOPOLOGY, S55_VIEW, S55_LEVELS, S55_KINDS };
+static const char *const names55[S55_KINDS] = {"depth clamp control", "logic op", "depth bounds", "conditional rendering", "raster off",
+    "clip distances", "common colour mask", "target layer", "multisample", "geometry/tessellation", "point size", "restart index",
+    "topology skipped", "target read as array/cube", "target read with mip levels"};
+static u64 count55[S55_KINDS], said55[S55_KINDS];
+static void state55(int kind, const char *what, u64 a, u64 b, u64 c) {
+    if (count55[kind]++ >= 4) return;
+    fprintf(stderr, "[bug55s] %s: frame=%llu %s %#llx %#llx %#llx\n", names55[kind], (unsigned long long)gfx_stat_presented, what,
+            (unsigned long long)a, (unsigned long long)b, (unsigned long long)c);
+}
+static void state55_draw(const u32 *regs, int indexed, int has_dsv, u32 w, u32 h) {
+    u32 topo = regs[M_BEGIN] & 0xFFFF;
+    u64 size = (u64)w << 32 | h;
+    if (has_dsv && (regs[M_DEPTH_TEST] & 1) && regs[M_VIEWPORT_CLIP_CONTROL] & 0x18) state55(S55_ZCLAMP, "register, target", regs[M_VIEWPORT_CLIP_CONTROL], size, 0);
+    if (regs[0x671] & 1) state55(S55_LOGIC, "enable, op", regs[0x671], regs[0x672], size);
+    if (regs[0x66F] & 1) state55(S55_BOUNDS, "min, max", regs[0x3E7], regs[0x3E8], size);
+    if (regs[0x555] > 1) state55(S55_COND, "mode", regs[0x555], 0, size);
+    if (!(regs[M_RASTER_ENABLE] & 1)) state55(S55_NORASTER, "register", regs[M_RASTER_ENABLE], 0, size);
+    if (regs[0x544] & 0xFF) state55(S55_CLIPDIST, "enabled", regs[0x544], 0, size);
+    if (regs[0x3E4] & 1)
+        for (u32 i = 1; i < (regs[M_CT_SELECT] & 15) && i < 8; i++)
+            if (regs[M_CT_WRITE(i)] != regs[M_CT_WRITE(0)]) { state55(S55_COMMONMASK, "target, its mask, mask 0", i, regs[M_CT_WRITE(i)], regs[M_CT_WRITE(0)]); break; }
+    for (u32 i = 0; i < (regs[M_CT_SELECT] & 15) && i < 8; i++) {
+        u32 ct = regs[M_CT_SELECT] >> (4 + 3 * i) & 7;
+        if (regs[M_CT(ct) + 4] && regs[M_CT(ct) + 8]) { state55(S55_LAYER, "target, layer", ct, regs[M_CT(ct) + 8], size); break; }
+    }
+    if (regs[0x574] & 0xF) state55(S55_MSAA, "mode", regs[0x574], 0, size);
+    for (u32 j = 2; j < 5; j++) if (regs[M_PIPELINE(j)] & 1) { state55(S55_STAGES, "stage, register", j, regs[M_PIPELINE(j)], size); break; }
+    if (topo == 0 && f32_of(regs[M_POINT_SIZE]) > 1.5f) state55(S55_POINT, "size", regs[M_POINT_SIZE], 0, size);
+    if (indexed && (regs[M_PRIMITIVE_RESTART] & 1) && (topo == 4 || regs[M_INDEX_BUFFER + 4] == 0 ||
+        regs[M_PRIMITIVE_RESTART_INDEX] != (regs[M_INDEX_BUFFER + 4] == 1 ? 0xFFFFu : 0xFFFFFFFFu)))
+        state55(S55_RESTART, "topology, index size, restart index", topo, regs[M_INDEX_BUFFER + 4], regs[M_PRIMITIVE_RESTART_INDEX]);
+}
+static void state55_report(void) {
+    for (u32 i = 0; i < S55_KINDS; i++) {
+        if (count55[i] == said55[i]) continue;
+        fprintf(stderr, "[bug55s] frame=%llu %s: %llu (+%llu)\n", (unsigned long long)gfx_stat_presented, names55[i], (unsigned long long)count55[i],
+                (unsigned long long)(count55[i] - said55[i]));
+        said55[i] = count55[i];
+    }
+}
+#endif
+
+#ifndef PS5_NO_BUG67A
+/* BUG67: what a clear of s is limited to, in host pixels: 0 the whole target, 1 the part *r, 2 nothing of it. */
+static int clear67_rect(const u32 *regs, const Surface *s, D3D11_RECT *r) {
+    LONG w = (LONG)s->width, h = (LONG)s->height;
+    *r = (D3D11_RECT){0, 0, (LONG)s->hw, (LONG)s->hh};
+    if (!(regs[0x43E] & 0x100) || !(regs[M_SCISSOR(0)] & 1)) return 0;
+    u32 x = regs[M_SCISSOR(0) + 1], y = regs[M_SCISSOR(0) + 2];
+    LONG x0 = (LONG)(x & 0xFFFF), x1 = (LONG)(x >> 16), y0 = (LONG)(y & 0xFFFF), y1 = (LONG)(y >> 16);
+    if (regs[M_WINDOW_ORIGIN] & 1) { LONG t = h - y1; y1 = h - y0; y0 = t; }   /* (as gfx_draw) */
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    if (x0 >= x1 || y0 >= y1) { *r = (D3D11_RECT){0, 0, 0, 0}; return 2; }
+    if (!x0 && !y0 && x1 == w && y1 == h) return 0;
+    *r = (D3D11_RECT){(LONG)floorf((float)x0 * s->sx), (LONG)floorf((float)y0 * s->sy),
+                      (LONG)ceilf((float)x1 * s->sx), (LONG)ceilf((float)y1 * s->sy)};
+    return 1;
+}
+static int clear67_integer(const Surface *s) {   /* (a drawn clear writes floats) */
+    switch (s->view) {
+    case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R8G8_UINT:
+    case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_R8_UINT: return 1;
+    default: return 0;
+    }
+}
+/* BUG67A: 1: the clear is done (or there is nothing of the target in its rectangle); 0: not a clear of a part. */
+static const D3D11_RECT *clear67_only;   /* (clear_channels: this rectangle only) */
+static int clear67_depth(const u32 *regs, Surface *s, u32 what);   /* (below: it draws) */
+static int clear67_color(const u32 *regs, Surface *s, const float color[4], u32 channels) {
+    D3D11_RECT r;
+    int part = clear67_rect(regs, s, &r);
+    if (!part || !s->rtv || clear67_integer(s)) return 0;
+    if (part == 1) {
+        clear67_only = &r;
+        clear_channels(s, color, channels);
+        clear67_only = NULL;
+    }
+    return 1;
+}
+#endif
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+/* BUG67S: the clears of a part, and targets drawn into for ever without a clear (diagnostic) */
+static struct { u64 color, depth, nothing, layer, integer, masked, other; } count67, said67;
+static struct { u64 guest, fresh; u32 width, height, run, blend, vertices; char ps[40]; D3D11_RECT r; } kept67[sizeof surfaces / sizeof *surfaces];
+static u32 lines67 = 12;
+static void clear67_fresh(const Surface *s) {   /* cleared, or drawn over: what was there is gone */
+    u32 i = (u32)(s - surfaces);
+    if (kept67[i].guest != s->guest || kept67[i].width != s->width || kept67[i].height != s->height) memset(&kept67[i], 0, sizeof kept67[i]);
+    kept67[i].guest = s->guest; kept67[i].width = s->width; kept67[i].height = s->height;
+    kept67[i].fresh = gfx_stat_presented;
+}
+static void clear67_note(const u32 *regs, const Surface *s, u32 arg) {
+    static struct { u32 what, x, y, w, h; } seen[64];
+    static u32 nseen;
+    D3D11_RECT r;
+    int part = clear67_rect(regs, s, &r);
+    u32 what = arg & (s->depth ? 3 : 0x3C), x = regs[M_SCISSOR(0) + 1], y = regs[M_SCISSOR(0) + 2];
+    if (!part && !s->depth) clear67_fresh(s);
+    count67.layer += arg >> 10 != 0;
+    count67.other += (regs[0x43E] & 0x1010) != 0;
+    count67.masked += !part && (what & 2) && s->depth && (regs[0x43E] & 1) && (regs[M_STENCIL_MASK] & 0xFF) != 0xFF;
+    if (!part) return;
+    if (part == 2) count67.nothing++;
+    else if (s->depth) count67.depth++;
+    else if (clear67_integer(s)) count67.integer++;
+    else count67.color++;
+    for (u32 i = 0; i < nseen; i++)
+        if (seen[i].what == what && seen[i].x == x && seen[i].y == y && seen[i].w == s->width && seen[i].h == s->height) return;
+    if (nseen == 64 || !lines67) return;
+    lines67--;
+    seen[nseen].what = what; seen[nseen].x = x; seen[nseen].y = y; seen[nseen].w = s->width; seen[nseen++].h = s->height;
+    fprintf(stderr, "[bug67] clear frame=%llu %s%s%s channels %#x, scissor x %u-%u y %u-%u origin %#x control %#x -> host %ld,%ld-%ld,%ld of %ux%u, "
+            "target %#llx %ux%u fmt %#x, stencil value %#x mask %#x: that part only\n", (unsigned long long)gfx_stat_presented,
+            s->depth ? "" : "colour", s->depth && (what & 1) ? "depth " : "", s->depth && (what & 2) ? "stencil" : "", s->depth ? 0 : what >> 2,
+            x & 0xFFFF, x >> 16, y & 0xFFFF, y >> 16, regs[M_WINDOW_ORIGIN], regs[0x43E], (long)r.left, (long)r.top, (long)r.right, (long)r.bottom,
+            s->hw, s->hh, (unsigned long long)s->guest, s->width, s->height, s->format, regs[0x368] & 0xFF, regs[M_STENCIL_MASK] & 0xFF);
+}
+static void clear67_report(void) {
+    if (memcmp(&count67, &said67, sizeof count67)) {
+        fprintf(stderr, "[bug67] totals frame=%llu clears of a part (that part only): colour=%llu depth/stencil=%llu outside the target=%llu; masked whole stencil clears=%llu; not honoured: "
+                "integer colour=%llu layer=%llu clear rectangle or viewport=%llu\n", (unsigned long long)gfx_stat_presented,
+                (unsigned long long)count67.color, (unsigned long long)count67.depth, (unsigned long long)count67.nothing, (unsigned long long)count67.masked,
+                (unsigned long long)count67.integer, (unsigned long long)count67.layer, (unsigned long long)count67.other);
+        said67 = count67;
+    }
+    u32 told = 0, n = 0;
+    for (u32 i = 0; i < nsurfaces; i++) n += kept67[i].run >= 30;
+    for (u32 i = 0; i < nsurfaces; i++) {
+        if (kept67[i].run < 30) continue;
+        if (told++ < 4)
+            fprintf(stderr, "[bug67] kept frame=%llu target %#llx %ux%u: blended into for %u frames without a clear; last %u vertices, ps %s, scissor %ld,%ld-%ld,%ld%s\n",
+                    (unsigned long long)gfx_stat_presented, (unsigned long long)kept67[i].guest, kept67[i].width, kept67[i].height, kept67[i].run,
+                    kept67[i].vertices, kept67[i].ps, (long)kept67[i].r.left, (long)kept67[i].r.top, (long)kept67[i].r.right, (long)kept67[i].r.bottom,
+                    told == 4 && n > 4 ? " (more not listed)" : "");
+        kept67[i].run = 0;   /* (the longest seen since the last report) */
+    }
+    if (lines67 < 2) lines67 = 2;
+}
+#endif
 
 void d3d11_clear(const u32 *regs, u32 arg) {
     if (!enter()) return;
@@ -1006,7 +1410,14 @@ void d3d11_clear(const u32 *regs, u32 arg) {
         u64 va = (u64)RT(rt, 0) << 32 | RT(rt, 1);
         Surface *s = surface(gpu_va_to_guest(va), RT(rt, 2), RT(rt, 3), RT(rt, 4), 0);
         if (s) {
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+            clear67_note(regs, s, arg);
+#endif
             float color[4] = {f32_of(regs[0x360]), f32_of(regs[0x361]), f32_of(regs[0x362]), f32_of(regs[0x363])};
+#ifndef PS5_NO_BUG67A
+            if (clear67_color(regs, s, color, (arg >> 2) & 0xF)) { }   /* a part of it */
+            else
+#endif
             if (((arg >> 2) & 0xF) == 0xF) ID3D11DeviceContext_ClearRenderTargetView(ctx, s->rtv, color);
             else clear_channels(s, color, (arg >> 2) & 0xF);   /* only some channels: a masked draw */
         }
@@ -1014,6 +1425,12 @@ void d3d11_clear(const u32 *regs, u32 arg) {
     if (arg & 3) {   /* depth, stencil */
         u64 va = (u64)regs[0x3F8] << 32 | regs[0x3F9];
         Surface *s = surface(gpu_va_to_guest(va), regs[0x48A], regs[0x48B], regs[0x3FA], 1);
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+        if (s) clear67_note(regs, s, arg);
+#endif
+#ifndef PS5_NO_BUG67A
+        if (s && clear67_depth(regs, s, arg & 3)) s = NULL;   /* a part of it: done */
+#endif
         if (s) ID3D11DeviceContext_ClearDepthStencilView(ctx, s->dsv, (arg & 1 ? D3D11_CLEAR_DEPTH : 0) | (arg & 2 ? D3D11_CLEAR_STENCIL : 0),
                                                          f32_of(regs[0x364]), (UINT8)regs[0x368]);
     }
@@ -1083,11 +1500,14 @@ typedef struct Shader {
     int cached;            /* an earlier run compiled it (its job is a load) */
     u64 asked_ms;          /* when a draw first asked for it (GetTickCount64), for the first-use log */
     struct Prewarm *prewarm;   /* a prewarm job (not a shader of the game yet): the entry it fills */
+    int scene;             /* (such a job of gpu_scene_warm.h) */
+    u32 dxbc_bytes;        /* its size in the pack, 0 unknown (enqueue_shader: small ones first) */
 #ifndef _WIN32
     u32 waited_ms;         /* how long draws have waited for it so far (wait_cached_shader) */
 #endif
     int drawn;             /* a draw (or launch) has used it: its first one was timed (first_draw_done) */
     u64 used;              /* the frame (gfx_stat_presented) a draw last asked for it */
+    int view65;            /* a vertex program that writes the viewport index (its header says so) */
 } Shader;
 
 /* ---- a texture's sRGB BC decode, off the render thread ------------------------------------
@@ -1188,8 +1608,12 @@ static struct Compiler {
     volatile u64 since_ms;
     const void *volatile dxbc;   /* what the driver is compiling (STEP_DRIVER) */
     volatile size_t dxbc_size;
+    int extra;                   /* (gpu_scene_warm.h: a thread that works only while no fight is on) */
 } compilers[COMPILERS_MAX];
 static u32 ncompilers;
+#ifdef SCENE_WARM
+static void scene_give(struct Shader *s, void *obj);
+#endif
 
 static const char *cache_dir(void) {
     static char dir[1024];
@@ -1203,6 +1627,174 @@ static const char *cache_dir(void) {
 
 static void cache_path(const Shader *s, char *path, size_t n) {
     shader_cache_file(path, n, cache_dir(), s->stage, s->hash, s->vs_outputs, s->table_hash);
+}
+
+static u32 pack_count;
+
+/* With a pack (below), what is compiled since goes to a folder of its own beside the folder, "<cache dir>-new": a
+ * look-up in it is quick, and its files are few enough to take to the PC for the next pack - the console's FTP
+ * server gave up listing the 45,000-file folder. */
+static const char *new_dir(void) {
+    static char dir[1100];
+    if (!dir[0]) {
+        snprintf(dir, sizeof dir, "%s-new", cache_dir());
+        CreateDirectoryA(dir, NULL);
+    }
+    return dir;
+}
+
+static void new_path(const Shader *s, char *path, size_t n) {
+    shader_cache_file(path, n, new_dir(), s->stage, s->hash, s->vs_outputs, s->table_hash);
+}
+
+/* The disk cache's files in one ("<cache dir>.pak", the SSBU port's scripts/pack-shadercache.py): a header, a table of
+ * the files' names (FNV-1a of each, sorted) with where each one's bytes are, and the bytes. Where a look-up in a
+ * folder of tens of thousands of files is slow - the PS4's: the renderer waited in stat 30% of its time while a match
+ * started (v00.13), the compiler threads in open 17% - a file of the pack is found in the table and read at its
+ * place. The folder is still asked for what the pack has not (shaders compiled since), and written to. */
+typedef struct { u64 name, offset; u32 size, pad; } PackEntry;
+static PackEntry *pack_index;
+static HANDLE pack_file = INVALID_HANDLE_VALUE;
+
+static void pack_open(void) {
+    char path[1100];
+#ifdef SSBU_TEST_EXPANDED_CACHE
+    snprintf(path, sizeof path, "%s-expanded.pak", cache_dir());
+#elif defined(SSBU_TEST_PACING)
+    snprintf(path, sizeof path, "%s-pacing.pak", cache_dir());
+#else
+    snprintf(path, sizeof path, "%s.pak", cache_dir());
+#endif
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    struct { char magic[8]; u32 version, count; } head;
+    DWORD got = 0, want;
+    PackEntry *index = NULL;
+    if (ReadFile(h, &head, sizeof head, &got, NULL) && got == sizeof head && !memcmp(head.magic, "SSBUDXBC", 8) && head.version == 1 &&
+        head.count && head.count <= UINT32_MAX / sizeof *index &&
+        (index = malloc((size_t)head.count * sizeof *index)) &&
+        ReadFile(h, index, want = head.count * (DWORD)sizeof *index, &got, NULL) && got == want) {
+        pack_index = index;
+        pack_count = head.count;
+        pack_file = h;
+        fprintf(stderr, "[gfx] shader cache pack: %u programs (%s)\n", pack_count, path);
+        return;
+    }
+    fprintf(stderr, "[gfx] shader cache pack %s: not one this runtime reads\n", path);
+    free(index);
+    CloseHandle(h);
+}
+
+static const PackEntry *pack_find(const char *path) {
+    if (!pack_count) return NULL;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    u64 name = shader_program_hash((const u8 *)base, (u32)strlen(base));
+    u32 lo = 0, hi = pack_count;
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (pack_index[mid].name < name) lo = mid + 1; else hi = mid;
+    }
+    return lo < pack_count && pack_index[lo].name == name ? &pack_index[lo] : NULL;
+}
+
+/* Whether a shader's DXBC was kept: in the pack (path: its name in the folder), else in the new folder (path: that
+ * file), else in the folder. */
+static int cache_find(const Shader *s, char *path, size_t n) {
+    cache_path(s, path, n);
+    if (pack_find(path)) return 1;
+    if (pack_count) {
+        char beside[1200];
+        new_path(s, beside, sizeof beside);
+        if (GetFileAttributesA(beside) != INVALID_FILE_ATTRIBUTES) { snprintf(path, n, "%s", beside); return 1; }
+    }
+    return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* A cache file's bytes (to free), from the pack or else the folder; NULL if neither has them. */
+static void *cache_read_loose(const char *path, long *size);
+static void *cache_read(const char *path, long *size) {
+    const PackEntry *e = pack_find(path);
+    if (e) {
+        void *code = malloc(e->size ? e->size : 1);
+        OVERLAPPED o = {0};
+        o.Offset = (DWORD)e->offset;
+        o.OffsetHigh = (DWORD)(e->offset >> 32);
+        DWORD got = 0;
+        if (code && e->size && ReadFile(pack_file, code, e->size, &got, &o) && got == e->size) { *size = (long)e->size; return code; }
+        free(code);
+    }
+    return cache_read_loose(path, size);
+}
+
+static void *cache_read_loose(const char *path, long *size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *code = n > 0 ? malloc(n) : NULL;
+    if (code && fread(code, 1, n, f) != (size_t)n) { free(code); code = NULL; }
+    fclose(f);
+    if (code) *size = n;
+    return code;
+}
+
+/* ---- the programs this machine's game has used: "<cache dir>-used.txt" --------------------
+ * With a pack (every program of the game, nearly all never met here) the folder's dates do not
+ * tell what was played, so each program the game uses is named in this list, once, in the order
+ * first used; the prewarm (below) makes the list's programs at the next start. */
+#define USED_SLOTS 65536
+static u64 *used_set;   /* the list's names (shader_program_hash; 0 = free) */
+static u32 used_count;
+static char (*used_names)[64];   /* (for the prewarm, read at start) */
+static u32 used_loaded, pack_count;
+static SRWLOCK used_lock = SRWLOCK_INIT;
+static FILE *used_file;
+
+/* (under used_lock, or before the compilers start) 1 if the name was not in the set */
+static int used_insert(const char *base) {
+    u64 k = shader_program_hash((const u8 *)base, (u32)strlen(base));
+    k += !k;
+    if (used_count >= USED_SLOTS / 2) return 0;
+    for (u32 i = 0; i < USED_SLOTS; i++) {
+        u64 *p = &used_set[((k * 0x9E3779B97F4A7C15ull >> 48) + i) & (USED_SLOTS - 1)];
+        if (*p == k) return 0;
+        if (!*p) { *p = k; used_count++; return 1; }
+    }
+    return 0;
+}
+
+static void used_open(void) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s-used.txt", cache_dir());
+    if (!(used_set = calloc(USED_SLOTS, sizeof *used_set))) return;
+    FILE *f = fopen(path, "r");
+    char line[128];
+    u32 cap = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || strlen(line) >= sizeof *used_names || !used_insert(line)) continue;
+        if (used_loaded == cap) {
+            void *more = realloc(used_names, sizeof *used_names * (cap = cap * 2 + 1024));
+            if (!more) break;
+            used_names = more;
+        }
+        memcpy(used_names[used_loaded++], line, strlen(line) + 1);
+    }
+    if (f) fclose(f);
+    used_file = fopen(path, "a");
+    fprintf(stderr, "[gfx] %u shader programs used here before (%s)\n", used_loaded, path);
+}
+
+/* A program the game now has: into the list if new. */
+static void used_note(const char *path) {
+    if (!used_set) return;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    AcquireSRWLockExclusive(&used_lock);
+    if (used_insert(base) && used_file) { fprintf(used_file, "%s\n", base); fflush(used_file); }
+    ReleaseSRWLockExclusive(&used_lock);
 }
 
 /* A file the ahead-of-time compiler wrote (dated 2001), now used by the game: dated now, so the
@@ -1228,7 +1820,7 @@ static HRESULT create_on(ID3D11Device *d, int stage, const void *code, size_t si
                                   : ID3D11Device_CreateComputeShader(d, code, size, NULL, (ID3D11ComputeShader **)obj);
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ORBIS__)   /* (not the consoles: no second device's memory and driver work there) */
 /* (Linux, on a compiler thread) a compute program launched once on a device of its own before the game gets it.
  * DXVK compiles a compute program's pipeline when it is first launched, on the thread that records the rendering
  * device's commands: every frame stood still behind it, up to 8 s for the skinning programs of a first match on a
@@ -1282,12 +1874,57 @@ static void compute_first_launch(const void *code, size_t size) {
  * GPU code in the driver's cache - measured 3.5 ms of its time a shader instead of 190 ms),
  * then the object the draws use. A warmed prewarm passes 0: its object needs no compile-device
  * copy, and that halves its work. */
+#if defined(SSBU_PS5) && !defined(PS5_NO_WARM54)
+/* WARM54: where each prewarmed or loaded shader's time goes, by step and kind of shader ([warm54] lines).
+ * W54(...): code only there with it. */
+#define W54(...) __VA_ARGS__
+static u64 warm54_read_ns, warm54_reads, warm54_check_ns;
+static struct { u64 n, wall, cpu, bytes, fast; } warm54_kind[3];   /* vertex, pixel, compute */
+static u64 warm54_cpu(void) {
+    struct timespec t;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
+}
+static void warm54_report(const char *when) {
+    static const char *const names[3] = {"vs", "ps", "cs"};
+    char line[640];
+    int n = 0;
+    for (int i = 0; i < 3; i++) {
+        u64 c = __atomic_load_n(&warm54_kind[i].n, __ATOMIC_RELAXED), d = c ? c : 1;
+        n += snprintf(line + n, sizeof line - (size_t)n, " %s: n=%llu create_us=%llu cpu_us=%llu bytes=%llu under_5ms=%llu;", names[i], (unsigned long long)c,
+                      (unsigned long long)(warm54_kind[i].wall / d / 1000), (unsigned long long)(warm54_kind[i].cpu / d / 1000),
+                      (unsigned long long)(warm54_kind[i].bytes / d), (unsigned long long)warm54_kind[i].fast);
+    }
+    u64 all = warm54_kind[0].n + warm54_kind[1].n + warm54_kind[2].n, r = warm54_reads;
+    fprintf(stderr, "[warm54] %s: read_us=%llu check_us=%llu (averages)%s\n", when, (unsigned long long)(warm54_read_ns / (r ? r : 1) / 1000),
+            (unsigned long long)(warm54_check_ns / (all ? all : 1) / 1000), line);
+}
+static void warm54_made(int stage, size_t bytes, u64 check, u64 wall, u64 cpu) {
+    int i = stage == SHADER_VERTEX ? 0 : stage == SHADER_PIXEL ? 1 : 2;
+    __atomic_add_fetch(&warm54_check_ns, check, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&warm54_kind[i].wall, wall, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&warm54_kind[i].cpu, cpu, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&warm54_kind[i].bytes, bytes, __ATOMIC_RELAXED);
+    if (wall < 5000000) __atomic_add_fetch(&warm54_kind[i].fast, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&warm54_kind[i].n, 1, __ATOMIC_RELAXED);
+}
+#else
+#define W54(...)
+#endif
+static volatile LONG64 driver_made, driver_ns;   /* (shaders the driver made, and its time for them) */
 static int create_noted(struct Compiler *me, Shader *s, const void *code, size_t size, int compile_dev_first) {
+    unsigned expected = s->stage == SHADER_VERTEX ? 1 : s->stage == SHADER_PIXEL ? 0 : 5;
+    W54(u64 check54 = rt_clock_ns();)
+    if (!dxbc_valid(code, size, expected)) {
+        fprintf(stderr, "[gfx] rejected malformed shader %s (%zu bytes) before driver creation\n", s->name, size);
+        return 0;
+    }
     me->dxbc = code;
     me->dxbc_size = size;
     me->step = STEP_DRIVER;
+    u64 t0 = rt_clock_ns();
+    W54(u64 cpu54 = warm54_cpu(); check54 = t0 - check54;)
     void *warm = NULL;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ORBIS__)
     if (s->stage == SHADER_COMPUTE) compute_first_launch(code, size);
 #endif
     /* (the compile device first even while the first frame waits, prewarm_gate: made on the game's device alone, NVIDIA's
@@ -1296,6 +1933,14 @@ static int create_noted(struct Compiler *me, Shader *s, const void *code, size_t
     if (compile_dev_first && compile_dev && SUCCEEDED(create_on(compile_dev, s->stage, code, size, &warm))) IUnknown_Release((IUnknown *)warm);
     int ok = SUCCEEDED(create_on(dev, s->stage, code, size, &s->obj));
     me->dxbc = NULL;
+    /* the driver's time in the log: a slow one by name, and every 100 the average (DXVK on a
+     * slow CPU: a draw is skipped until its shaders are made) */
+    u64 ns = rt_clock_ns() - t0;
+    W54(warm54_made(s->stage, size, check54, ns, warm54_cpu() - cpu54);)
+    LONG64 made = InterlockedIncrement64(&driver_made), total = InterlockedAdd64(&driver_ns, (LONG64)ns);
+    if (ns >= 500000000ull) fprintf(stderr, "[gfx] %s: the driver took %.2f s (%zu bytes of DXBC)\n", s->name, ns / 1e9, size);
+    if (made % 100 == 0)
+        fprintf(stderr, "[gfx] %lld shaders made by the driver, %.0f ms each on average\n", (long long)made, total / 1e6 / made);
     return ok;
 }
 
@@ -1319,7 +1964,7 @@ static int create_noted(struct Compiler *me, Shader *s, const void *code, size_t
  * only the played programs below that. The first start after a warm pass (warm.done) still makes
  * the whole cache once and writes prewarm-all.done; that once is about 22 s and 4.2 GB for
  * 65,000 here. Native Direct3D on Windows keeps the played-only default. */
-typedef struct Prewarm { u64 hash, table_hash; u32 vs_outputs, outputs; int stage; LONG state; void *obj; } Prewarm;
+typedef struct Prewarm { u64 hash, table_hash; u32 vs_outputs, outputs; int stage; LONG state; void *obj; int over; Shader *waiter; } Prewarm;   /* (over: PW_FAILED for the budget only; waiter: the game's shader that gets the object, scene_ask) */
 enum { PW_EMPTY, PW_QUEUED, PW_LOADING, PW_READY, PW_TAKEN, PW_FAILED };
 #define PREWARM_SLOTS 131072
 static Prewarm *volatile prewarm_table;
@@ -1486,12 +2131,14 @@ static Prewarm *prewarm_slot(int stage, u64 hash, u32 vs_outputs, u64 table_hash
 
 /* The game asks for a program: its object, if the prewarm made it; else NULL, and the prewarm
  * leaves it alone from now on (the game's own load takes over). */
-static void *prewarm_take(const Shader *s) {
+static void *prewarm_take(const Shader *s, int *failed) {
+    *failed = 0;
     if (!prewarm_table) return NULL;
     void *obj = NULL;
     AcquireSRWLockExclusive(&prewarm_lock);
     Prewarm *p = prewarm_slot(s->stage, s->hash, s->vs_outputs, s->table_hash, 0);
     if (p && p->state == PW_READY) { obj = p->obj; p->obj = NULL; prewarm_taken++; }
+    *failed = p && p->state == PW_FAILED && !p->over;   /* (one left out by the budget is a good file, never tried) */
     if (p && p->state != PW_FAILED) p->state = PW_TAKEN;
     ReleaseSRWLockExclusive(&prewarm_lock);
     return obj;
@@ -1515,6 +2162,31 @@ static int prewarm_room(void) {   /* (under jobs_lock) */
 }
 static u32 dxbc_outputs(const u8 *code, size_t size);   /* (see "first draws") */
 
+/* A kept program's object from the pack or the folder: 1 made, 0 no file, -1 refused. outputs (may be
+ * NULL): a vertex program's generic outputs, from its DXBC.
+ * Pack lookup hashes the basename. Bypass it explicitly for a repaired loose copy. */
+static int try_cached_shader(struct Compiler *me, Shader *s, const char *path, int compile_dev_first, u32 *outputs) {
+    long n = 0;
+    W54(u64 read54 = rt_clock_ns();)
+    void *code = cache_read(path, &n);
+    W54(__atomic_add_fetch(&warm54_read_ns, rt_clock_ns() - read54, __ATOMIC_RELAXED); __atomic_add_fetch(&warm54_reads, 1, __ATOMIC_RELAXED);)
+    int result = code ? (create_noted(me,s,code,n,compile_dev_first) ? 1 : -1) : 0;
+    if (result == 1 && outputs && s->stage == SHADER_VERTEX) *outputs = dxbc_outputs(code, n);
+    free(code);
+    if (result != 1 && pack_find(path)) {
+        char repair[1200];
+        new_path(s, repair, sizeof repair);
+        code = cache_read_loose(repair, &n);
+        if (code && create_noted(me,s,code,n,compile_dev_first)) {
+            fprintf(stderr,"[gfx] recovered packed shader from %s\n",repair);
+            result = 1;
+            if (outputs && s->stage == SHADER_VERTEX) *outputs = dxbc_outputs(code, n);
+        }
+        free(code);
+    }
+    return result;
+}
+
 /* (on a compiler thread) one prewarm job: the file, then both devices' objects */
 static void prewarm_job(struct Compiler *me, Shader *s) {
     Prewarm *p = s->prewarm;
@@ -1523,6 +2195,7 @@ static void prewarm_job(struct Compiler *me, Shader *s) {
     if (go && prewarm_budget && private_bytes() > prewarm_bytes0 + prewarm_budget) {   /* (over the budget: left to the game's own load) */
         go = 0;
         p->state = PW_FAILED;
+        p->over = 1;
         prewarm_over++;
     }
     if (go) p->state = PW_LOADING;
@@ -1531,24 +2204,31 @@ static void prewarm_job(struct Compiler *me, Shader *s) {
     u32 outputs = s->stage == SHADER_PIXEL ? s->vs_outputs : ~0u;
     if (go) {
         char path[1200];
-        cache_path(s, path, sizeof path);
+        if (!cache_find(s, path, sizeof path)) cache_path(s, path, sizeof path);
         me->step = STEP_CACHE;
-        FILE *f = fopen(path, "rb");
-        if (f) {
-            fseek(f, 0, SEEK_END);
-            long n = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            void *code = n > 0 ? malloc(n) : NULL;
-            /* (a warmed cache: the rendering device's object is all the prewarm needs; the
-             * compile device is for a full compile. Without a warm pass, keep using it.) */
-            if (code && fread(code, 1, n, f) == (size_t)n && create_noted(me, s, code, n, !prewarm_warmed)) obj = s->obj;
-            if (obj && s->stage == SHADER_VERTEX) outputs = dxbc_outputs(code, n);
-            fclose(f);
-            free(code);
-        }
+        /* (a warmed cache: the rendering device's object is all the prewarm needs; the
+         * compile device is for a full compile. Without a warm pass, keep using it.) */
+        int result = try_cached_shader(me, s, path, !prewarm_warmed, &outputs);
+        if (result == 1) obj = s->obj;
+#ifdef SSBU_TEST_PACING
+        if (!obj) fprintf(stderr,"[warm-miss] %s %s\n",result?"driver":"disk",path);
+#endif
     }
     int failed = 0;
+#ifdef SCENE_WARM
+    Shader *waiter = NULL;
+    void *given = NULL;
+#endif
     AcquireSRWLockExclusive(&prewarm_lock);
+#ifdef SCENE_WARM
+    if (go && (waiter = p->waiter)) {   /* (the game asked meanwhile: the object is its own at once) */
+        p->waiter = NULL;
+        p->state = obj ? PW_TAKEN : PW_FAILED;
+        failed = !obj;
+        given = obj;
+        obj = NULL;
+    } else
+#endif
     if (go && p->state == PW_LOADING) {
         p->outputs = outputs;
         p->obj = obj;
@@ -1560,7 +2240,13 @@ static void prewarm_job(struct Compiler *me, Shader *s) {
     ReleaseSRWLockExclusive(&prewarm_lock);
     if (failed) fprintf(stderr, "[gfx] prewarm: %s failed; left to first use\n", s->name);
     if (obj) IUnknown_Release((IUnknown *)obj);   /* the game loaded its own meanwhile */
-    if (InterlockedIncrement(&prewarm_done) == prewarm_total) {
+#ifdef SCENE_WARM
+    if (waiter) scene_give(waiter, given);
+    if (s->scene) return;   /* (not of the start's count) */
+#endif
+    LONG done = InterlockedIncrement(&prewarm_done);
+    W54(if (done == 300 || done == prewarm_total) warm54_report(done == 300 ? "first 300" : "prewarm done");)
+    if (done == prewarm_total) {
         prewarm_finished_at = GetTickCount64();
         if (prewarm_mark_wanted) {
             prewarm_mark_write(cache_dir(), prewarm_mark_size, prewarm_mark_time, prewarm_budget, prewarm_mark_exe, prewarm_mark_driver);
@@ -1591,27 +2277,42 @@ static void prewarm_job(struct Compiler *me, Shader *s) {
 /* (on a compiler thread) the shader's GPU code: 1 ready, 2 failed */
 static LONG make_ready(struct Compiler *me, Shader *s) {
     char path[1200];
-    cache_path(s, path, sizeof path);
+    int kept = s->cached && cache_find(s, path, sizeof path);
+    if (!kept) cache_path(s, path, sizeof path);
     me->step = STEP_CACHE;
-    FILE *f = s->cached ? fopen(path, "rb") : NULL;
-    if (f) {   /* compiled in an earlier run */
-        fseek(f, 0, SEEK_END);
-        long n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        void *code = n > 0 ? malloc(n) : NULL;
-        int ok = code && fread(code, 1, n, f) == (size_t)n && create_noted(me, s, code, n, 1);
-        fclose(f);
-        free(code);
-        if (ok) { cache_touch(path); return 1; }
+    if (kept && try_cached_shader(me, s, path, 1, NULL) == 1) {   /* compiled in an earlier run */
+        if (!pack_find(path)) cache_touch(path);
+        used_note(path);
+        return 1;
     }
     if (!s->hlsl) return 2;   /* (put away and its cache file gone since: nothing to make it from) */
     me->step = STEP_FXC;
     ID3DBlob *code = NULL, *errors = NULL;
+    u64 t0 = rt_clock_ns();
     HRESULT hr = shader_cache_compile(s->hlsl, s->name, s->stage, &code, &errors);
+    u64 compile_ns = rt_clock_ns() - t0;
     LONG state = 2;
     if (SUCCEEDED(hr) && create_noted(me, s, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), 1)) {
-        f = fopen(path, "wb");
-        if (f) { fwrite(ID3D10Blob_GetBufferPointer(code), 1, ID3D10Blob_GetBufferSize(code), f); fclose(f); }
+        if (pack_count) new_path(s, path, sizeof path);   /* (beside the pack's folder: new_dir) */
+        /* Publish only a complete file. A game exit during compilation used to
+         * leave a partial DXBC under the final cache key on PS5. */
+        char pending[1280];
+        snprintf(pending, sizeof pending, "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+        FILE *f = fopen(pending, "wb");
+        if (f) {
+            size_t size = ID3D10Blob_GetBufferSize(code);
+            size_t written = fwrite(ID3D10Blob_GetBufferPointer(code), 1, size, f);
+            int closed = fclose(f);
+            if (written != size || closed != 0 || !MoveFileExA(pending, path, 1 /* MOVEFILE_REPLACE_EXISTING */))
+            {
+                fprintf(stderr,"[gfx] shader cache publication failed %s\n",path);
+                DeleteFileA(pending);
+            }
+        } else fprintf(stderr,"[gfx] shader cache open failed %s\n",pending);
+        /* by name: what the next shader pack is to have (a draw with it was skipped meanwhile) */
+        const char *base = strrchr(path, '/');
+        fprintf(stderr, "[gfx] %s: not in the shader cache, compiled from HLSL in %.1f s\n", base ? base + 1 : path, compile_ns / 1e9);
+        used_note(path);
         state = 1;
     } else {
         fprintf(stderr, "[gfx] shader %s failed to compile:\n%.2000s\n", s->name,
@@ -1622,6 +2323,10 @@ static LONG make_ready(struct Compiler *me, Shader *s) {
     return state;
 }
 
+#ifdef SCENE_WARM
+#include "gpu_scene_warm.h"
+#endif
+
 static DWORD WINAPI compiler_main(void *arg) {
     struct Compiler *me = arg;
     me->thread = GetCurrentThreadId();
@@ -1630,11 +2335,42 @@ static DWORD WINAPI compiler_main(void *arg) {
     ULONG guarantee = 64 << 10;   /* room for the crash report, should a compile overflow even this stack */
     SetThreadStackGuarantee(&guarantee);
     int prewarms = me != &compilers[0];
+    /* and with three or more, the first keeps to loads from the disk cache (quick): compiles from HLSL
+     * take seconds each (up to 21 s on the PS4), and with every thread on one, a compute program's load
+     * that its draw waits for waited its whole 250 ms, frame after frame (v00.20: 6 fps at a match's start) */
+    int compiles = prewarms || ncompilers < 3;
     for (;;) {
         AcquireSRWLockExclusive(&jobs_lock);
-        while (!job_queue[0].head && !job_queue[1].head && !decode_queue.head && !(prewarms && job_queue[2].head && prewarm_room()))
+#ifdef SCENE_WARM
+        int q, part;   /* (4: a program of class part, gpu_scene_warm.h) */
+        for (;;) {
+            part = prewarms ? scene_class() : -1;
+            if (me->extra) q = game_fight_on() ? -1 : job_queue[0].head ? 0 : part >= 0 ? 4 : -1;
+            else q = job_queue[0].head ? 0 : compiles && job_queue[1].head ? 1 : decode_queue.head ? 3 : part == 0 || part == 1 ? 4
+                   : prewarms && job_queue[2].head && prewarm_room() ? 2 : part >= 0 ? 4 : -1;
+            if (q >= 0) break;
+            /* (a fight's start and end wake nobody: the threads they concern look now and then. The extra ones have a
+             * variable of their own, which nobody wakes: a job woken for on jobs_cv may be one they do not take) */
+            int held = prewarms && (scene_waiting[0] || scene_waiting[1] || scene_waiting[2]);
+            if (me->extra) SleepConditionVariableSRW(&scene_cv, &jobs_lock, game_fight_on() ? 100 : 20, 0);
+            else SleepConditionVariableSRW(&jobs_cv, &jobs_lock, held ? 100 : INFINITE, 0);
+        }
+        if (q == 4) {
+            u32 program = scene_pop(part);
+            ReleaseSRWLockExclusive(&jobs_lock);
+            if (program == ~0u) continue;
+            scene_job(me, program, part);
+            AcquireSRWLockExclusive(&jobs_lock);
+            scene_running[part]--;
+            ReleaseSRWLockExclusive(&jobs_lock);
+            WakeConditionVariable(&jobs_cv);
+            continue;
+        }
+#else
+        while (!job_queue[0].head && !(compiles && job_queue[1].head) && !decode_queue.head && !(prewarms && job_queue[2].head && prewarm_room()))
             SleepConditionVariableSRW(&jobs_cv, &jobs_lock, INFINITE, 0);
-        int q = job_queue[0].head ? 0 : job_queue[1].head ? 1 : decode_queue.head ? 3 : 2;
+        int q = job_queue[0].head ? 0 : compiles && job_queue[1].head ? 1 : decode_queue.head ? 3 : 2;
+#endif
         if (q == 3) {   /* (a texture's decode: see AsyncDecode) */
             AsyncDecode *dec = decode_queue.head;
             if (!(decode_queue.head = dec->next)) decode_queue.tail = NULL;
@@ -1850,7 +2586,7 @@ static u32 prewarm_queue_named(const char *list, u32 total, Shader **head, Shade
         if (*queued >= total) continue;
         snprintf(fname, sizeof fname, "v%u_%s.dxbc", SHADER_CACHE_DXBC_VERSION, line);
         snprintf(file, sizeof file, "%s/%s", cache_dir(), fname);
-        if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) continue;   /* (not made by Prepare Shaders here) */
+        if (!pack_find(file) && GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) continue;   /* (not made by Prepare Shaders here) */
         if (*queued == *cap) {
             Prewarm **more = realloc(*order, sizeof **order * (*cap = *cap * 2 + 1024));
             if (!more) break;
@@ -1954,7 +2690,7 @@ static void prewarm_gate(void) {
 static DWORD WINAPI prewarm_main(void *unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"shader prewarm");
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ORBIS__)
     compute_first_launch(NULL, 0);
 #endif
     const char *mb = getenv("SSBU_SHADER_PREWARM_MB");
@@ -2005,14 +2741,31 @@ static DWORD WINAPI prewarm_main(void *unused) {
         prewarm_mark_exe = exe_key;
         prewarm_mark_driver = driver_key;
     }
-    Found *found;
-    u32 n = cache_files(cache_dir(), &found, unplayed != UNPLAYED_NONE);
+    Found *found = NULL;
+    u32 n = 0;
+    if (used_set) {   /* with a pack: the used list, in the order first used, its newest PREWARM_MAX (PS5: WARM54) */
+        const char *env = getenv("SSBU_SHADER_PREWARM_MAX");
+#ifdef SSBU_TEST_COST
+        const u32 default_max=4500;
+#else
+        const u32 default_max=3000;
+#endif
+        u32 max = env ? (u32)atoi(env) : default_max, from = used_loaded > max ? used_loaded - max : 0, old = 0;
+        W54(if (from) old = (u32)((u64)max * 2 / 3);)   /* (over the cap: the oldest 2/3 of it - boot, title, first menu - before the newest 1/3) */
+        if (used_loaded > from) found = calloc(used_loaded - from, sizeof *found);
+        for (u32 i = from; found && i < used_loaded; i++) {
+            snprintf(found[n].name, sizeof found->name, "%s", used_names[n < old ? n : i]);
+            found[n++].written = SHADER_CACHE_PLAYED;   /* (all of them played here) */
+        }
+        free(used_names);
+        used_names = NULL;
+    } else n = cache_files(cache_dir(), &found, unplayed != UNPLAYED_NONE);
     prewarm_t0 = GetTickCount64();
     prewarm_bytes0 = private_bytes();
     const char *threads = getenv("SSBU_SHADER_PREWARM_THREADS");
     if (threads && *threads) prewarm_after = atoi(threads) > 0 ? atoi(threads) : 0;
-    Prewarm *table = calloc(PREWARM_SLOTS, sizeof *table);
-    prewarm_table = table;
+    Prewarm *table = prewarm_table;   /* (scene_open's, when it made one) */
+    if (!table) prewarm_table = table = calloc(PREWARM_SLOTS, sizeof *table);
     u32 order_cap = n ? n : 1024;   /* (grows for the shipped list: prewarm_queue_list) */
     Prewarm **order = malloc(sizeof *order * order_cap);   /* (the entries in queue order) */
     Shader *head = NULL, *tail = NULL;
@@ -3396,13 +4149,22 @@ static void enqueue_shader(Shader *s) {
     if (q == 0 && s->stage == SHADER_COMPUTE) {
         if (!(s->next_job = job_queue[0].head)) job_queue[0].tail = s;
         job_queue[0].head = s;
+#ifdef SCENE_WARM
+    } else if (q == 0 && s->dxbc_bytes && s->dxbc_bytes < 65536) {
+        /* before the first large one: effects' vertex programs take 0.5 s each where the driver has not met them, and
+         * a stage's small ones behind a dozen of those left its background black for seconds */
+        Shader **at = &job_queue[0].head;
+        while (*at && ((*at)->stage == SHADER_COMPUTE || !(*at)->dxbc_bytes || (*at)->dxbc_bytes < 65536)) at = &(*at)->next_job;
+        if (!(s->next_job = *at)) job_queue[0].tail = s;
+        *at = s;
+#endif
     } else {
         if (job_queue[q].tail) job_queue[q].tail->next_job = s;
         else job_queue[q].head = s;
         job_queue[q].tail = s;
     }
     ReleaseSRWLockExclusive(&jobs_lock);
-    WakeConditionVariable(&jobs_cv);
+    WakeAllConditionVariable(&jobs_cv);   /* (all: the one woken may be the first, which leaves compiles) */
 }
 
 /* A draw waits for its programs (wait_cached_shader, below): while it does, its program goes to
@@ -3423,6 +4185,10 @@ static void bump_shader(Shader *s) {
     ReleaseSRWLockExclusive(&jobs_lock);
 }
 
+#ifdef __ORBIS__
+__attribute__((weak)) void ps4_heap_summary(char *out, size_t n);   /* (the port's heap: port/ps4_runtime.cpp) */
+#endif
+
 /* For a crash or freeze report: what each compiler thread is doing (to line, a line at a time),
  * its program kept next to the disk cache (shadercrash/) so it can be compiled again outside the
  * game. */
@@ -3437,24 +4203,32 @@ void d3d11_report_compiles(void (*line)(const char *text)) {
         LONG step = compilers[i].step;
         if (!s || step == STEP_IDLE) continue;
         if (!busy++) line("shader compiler threads at the time:\n");
+        u64 since = compilers[i].since_ms;
+        u64 took = now > since ? now - since : 0;   /* (set by the compiler after `now` was read) */
+        /* Its program saved only when this thread crashed in it, or it has been at it for a while:
+         * a compile that just started frees its HLSL when fxc is done - v00.25's freeze reports
+         * read it as it went (fputs of NULL) and the report itself crashed the game. */
+        int keep = compilers[i].thread == self || took >= 2000;
         char dir[1100], path[1200];
         snprintf(dir, sizeof dir, "%s/../shadercrash", rt_data_dir);
-        CreateDirectoryA(dir, NULL);
         const char *saved = "";
-        if (s->hlsl) {
+        const char *hlsl = keep ? s->hlsl : NULL;   /* (read once) */
+        if (hlsl) {
+            CreateDirectoryA(dir, NULL);
             snprintf(path, sizeof path, "%s/%s_%08x_%016llx.hlsl", dir, s->name, s->vs_outputs, s->table_hash);
             FILE *f = fopen(path, "w");
-            if (f) { fputs(s->hlsl, f); fclose(f); saved = "; HLSL saved"; }
+            if (f) { fputs(hlsl, f); fclose(f); saved = "; HLSL saved"; }
         }
-        const void *dxbc = compilers[i].dxbc;
+        const void *dxbc = keep ? compilers[i].dxbc : NULL;
         size_t size = compilers[i].dxbc_size;
         if (step == STEP_DRIVER && dxbc && size) {
+            CreateDirectoryA(dir, NULL);
             snprintf(path, sizeof path, "%s/%s_%08x_%016llx.dxbc", dir, s->name, s->vs_outputs, s->table_hash);
             FILE *f = fopen(path, "wb");
-            if (f) { fwrite(dxbc, 1, size, f); fclose(f); saved = s->hlsl ? "; HLSL and DXBC saved" : "; DXBC saved"; }
+            if (f) { fwrite(dxbc, 1, size, f); fclose(f); saved = hlsl ? "; HLSL and DXBC saved" : "; DXBC saved"; }
         }
         snprintf(text, sizeof text, "  thread %lu%s: %s - %s, for %.1f s%s\n", (unsigned long)compilers[i].thread, compilers[i].thread == self ? " (this thread)" : "",
-                 s->name, what[step], (now - compilers[i].since_ms) / 1000.0, saved);
+                 s->name, step >= 0 && step < 4 ? what[step] : "?", took / 1000.0, saved);
         line(text);
     }
     if (busy) { snprintf(text, sizeof text, "  (programs in %s/../shadercrash)\n", rt_data_dir); line(text); }
@@ -3533,6 +4307,11 @@ static void evict_shaders(void) {
     if (keep == ~0u) { const char *e = getenv("SSBU_SHADER_KEEP"); keep = e ? (u32)atoi(e) : 2500; }
     if (count_prewarm < 0) { const char *e = getenv("SSBU_SHADER_KEEP_PREWARM"); count_prewarm = e && atoi(e) > 0; }
     if (!keep || gfx_stat_presented % 60) return;
+#ifdef SSBU_PS5
+    /* Not with a pack: its programs have no file of their own, so the test below refused nearly every one, after a file
+     * look-up each - all of them again every 60 frames, 45 to 100 ms in the present, once a session had used 2500. */
+    if (pack_count) return;
+#endif
     u32 made = 0, old = 0;
     for (u32 i = 0; i < shader_count; i++)
         if (shader_cache[i]->state == 1 && shader_cache[i]->obj) {
@@ -3690,6 +4469,7 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
         FILE *f = fopen(path, "wb");
         if (f) { static const u8 zero[0x50]; fwrite(zero, 1, 0x50, f); fwrite(p + 0x50, 1, size - 0x50, f); fclose(f); }
     }
+    s->view65 = stage == SHADER_VERTEX && (p[0x35] & 4);
     s->table_hash = table_hash(&s->info, &src);
     if (s->info.unsupported[0]) fprintf(stderr, "[gfx] %s: %s\n", s->name, s->info.unsupported);
     const char *find = getenv("SSBU_GFX_FIND");   /* debug: other copies of this program in guest memory */
@@ -3724,11 +4504,18 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
         FILE *f = fopen(path, "w");
         if (f) { fputs(s->hlsl, f); fclose(f); }
     }
-    void *made = prewarm_take(s);
+    int prewarm_failed;
+#ifdef SCENE_WARM
+    if (stage != SHADER_COMPUTE && scene_ask(s)) return s;   /* (being made right now: ready when that job ends) */
+#endif
+    void *made = prewarm_take(s, &prewarm_failed);
     if (made) {   /* the prewarm made it: ready now */
         char used[1200];
         cache_path(s, used, sizeof used);
         cache_touch(used);   /* (played again: the next start's prewarm keeps it) */
+#ifdef SCENE_WARM
+        used_note(used);     /* (made ahead from the scene index: not in the list yet) */
+#endif
         s->obj = made;
         free(s->hlsl);
         s->hlsl = NULL;
@@ -3737,15 +4524,20 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
         return s;
     }
     char path[1200];
-    cache_path(s, path, sizeof path);
-    s->cached = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    /* Keep a known failed load off the latency-sensitive cache queue. */
+    s->cached = !prewarm_failed && cache_find(s, path, sizeof path);
     s->asked_ms = GetTickCount64();
+#ifdef SCENE_WARM
+    const PackEntry *packed = s->cached ? pack_find(path) : NULL;
+    s->dxbc_bytes = packed ? packed->size : 0;
+    InterlockedIncrement(&scene_missed);
+#endif
     /* A program compiled at its first draw (fxc, seconds: its draws skipped until then) is noted in the cache folder's
      * drawn_keys.txt, so that Prepare Shaders (tools/shader_aot.py) compiles it ahead next time, with the variant the
      * draw wanted (the vertex outputs it was paired with, the alpha test's): the pairings the ahead-of-time pass
      * can't guess from the game's files. Programs whose code depends on a draw's constant buffers (tables) can't be
      * made ahead, nor compute programs (their launch size): left out. */
-    if (!s->cached && stage != SHADER_COMPUTE && !s->info.ntables) {
+    if (!s->cached && !prewarm_failed && stage != SHADER_COMPUTE && !s->info.ntables) {
         static SRWLOCK keys_lock = SRWLOCK_INIT;
         char kp[1100];
         snprintf(kp, sizeof kp, "%s/drawn_keys.txt", cache_dir());
@@ -3763,11 +4555,24 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
      * leaves its outputs (skinned vertices) unwritten for a frame. The graphics programs are
      * waited for in d3d11_draw instead, after both of a draw's programs have been enqueued: a wait
      * here would make the pixel program start only once the vertex program is ready, and a skipped
-     * draw is an effect missing the first time it is used (vertex and pixel programs too). */
+     * draw is an effect missing the first time it is used (vertex and pixel programs too).
+     * 60 ms at most on the PS4, where
+     * one takes ~150 ms from the disk cache: a new fighter's dozen-odd at 250 ms each made seconds
+     * of 6 fps at a match's start (v00.22); SSBU_COMPUTE_WAIT_MS sets it. */
+    static int wait_ms = -1;
+    if (wait_ms < 0) {
+#ifdef __ORBIS__
+        wait_ms = getenv("SSBU_COMPUTE_WAIT_MS") ? atoi(getenv("SSBU_COMPUTE_WAIT_MS")) : 60;
+#else
+        wait_ms = getenv("SSBU_COMPUTE_WAIT_MS") ? atoi(getenv("SSBU_COMPUTE_WAIT_MS")) : 250;
+#endif
+    }
     if (stage == SHADER_COMPUTE && s->cached) {
         u64 t0 = GetTickCount64();
-        for (u64 until = t0 + 250; s->state == 0 && GetTickCount64() < until;) wait_pause();
+        for (u64 until = t0 + (u64)wait_ms; s->state == 0 && GetTickCount64() < until;) wait_pause();
         wait_logged(GetTickCount64() - t0, stage, s->name);
+        static int told;
+        if (s->state == 0 && told++ < 40) fprintf(stderr, "[gfx] %s: not ready after %d ms, launched once it is\n", s->name, wait_ms);
     }
     return s;
 }
@@ -3780,6 +4585,11 @@ static Shader *find_shader_ex(u64 g, int stage, u32 vs_outputs, const CbBinding 
 static void wait_cached_shader(Shader *s, int stage) {
     if (!s || s->state != 0) return;   /* (ready or failed: nothing to wait for) */
     if (!on_dxvk()) return;   /* (native Direct3D: its programs are made before the first frame, prewarm_gate) */
+#ifdef __ORBIS__
+    /* (the consoles: its draws are skipped until it is ready, as before this wait existed. A program takes far longer
+     * from the disk cache there, and a new fighter's many at 50 ms each would hold a match's start: see get_shader_ex) */
+    return;
+#endif
     if (!s->cached) {   /* not in the cache: a full compile; its first draws are skipped until it is ready */
         static char seen[64][32];
         static u32 nseen;
@@ -3830,6 +4640,105 @@ static const u32 ring_count[RING_CLASSES] = {8192, 2048, 1024, 256, 64};
 static struct { ID3D11Buffer *buf; ID3D11ShaderResourceView **srv; u32 next, gen; } rings[RING_CLASSES];   /* (gen: discards so far) */
 static int rings_ok = -1;
 
+#ifdef SSBU_TEST_COST
+typedef struct {
+    u64 max_ns, total_ns, discarded;
+    u32 maps, wraps, peak_bytes, mode;
+    const char *kind;
+} UploadTimings;
+static UploadTimings upload_times;
+static inline HRESULT upload_map_timed(ID3D11Buffer *buffer, D3D11_MAP mode, D3D11_MAPPED_SUBRESOURCE *mapped, const char *kind, u32 bytes) {
+    u64 start=rt_clock_ns();
+    HRESULT result=ID3D11DeviceContext_Map(ctx,(ID3D11Resource *)buffer,0,mode,0,mapped);
+    u64 ns=rt_clock_ns()-start;
+    upload_times.maps++;
+    upload_times.total_ns+=ns;
+    if (mode==D3D11_MAP_WRITE_DISCARD) {
+        upload_times.discarded+=bytes;
+        upload_times.wraps++;
+    }
+    if (ns>upload_times.max_ns) {
+        upload_times.max_ns=ns;
+        upload_times.peak_bytes=bytes;
+        upload_times.mode=mode;
+        upload_times.kind=kind;
+    }
+    return result;
+}
+#define UPLOAD_MAP(b,m,d,k,n) upload_map_timed(b,m,d,k,n)
+#else
+#define UPLOAD_MAP(b,m,d,k,n) ID3D11DeviceContext_Map(ctx,(ID3D11Resource *)(b),0,m,0,d)
+#endif
+
+#ifdef SSBU_TEST_COST
+/* One owner under the immediate-context lock. Generation belongs to the
+ * class, not the bank, so an old LastUpload cannot survive a rotation. */
+typedef struct {
+    ID3D11Buffer *buf;
+    ID3D11ShaderResourceView **srv;
+    ID3D11Query *done;
+    int used;
+} RingBank;
+static RingBank banks[RING_CLASSES][24];
+static u32 bank_limit[RING_CLASSES]={3,4,8,12,24}, bank_index[RING_CLASSES];
+static u64 bank_reuse,bank_discard;
+static void ring_bank_init(u32 c, D3D11_BUFFER_DESC *bd) {
+    D3D11_QUERY_DESC q={D3D11_QUERY_EVENT,0};
+    for (u32 n=0;n<bank_limit[c];n++) {
+        RingBank *b=&banks[c][n];
+        if (FAILED(ID3D11Device_CreateQuery(dev,&q,&b->done))) goto fail;
+        if (!n) {
+            b->buf=rings[c].buf;
+            b->srv=rings[c].srv;
+            continue;
+        }
+        if (FAILED(ID3D11Device_CreateBuffer(dev,bd,NULL,&b->buf))) goto fail;
+        b->srv=calloc(ring_count[c],sizeof *b->srv);
+        if (!b->srv) goto fail;
+        for (u32 i=0;i<ring_count[c];i++) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd={DXGI_FORMAT_R32_TYPELESS,D3D11_SRV_DIMENSION_BUFFEREX};
+            sd.BufferEx.FirstElement=i*ring_chunk[c]/4;
+            sd.BufferEx.NumElements=ring_chunk[c]/4;
+            sd.BufferEx.Flags=D3D11_BUFFEREX_SRV_FLAG_RAW;
+            if (FAILED(ID3D11Device_CreateShaderResourceView(dev,(ID3D11Resource *)b->buf,&sd,&b->srv[i]))) goto fail;
+        }
+        continue;
+    fail:
+        if (b->srv) {
+            for (u32 i=0;i<ring_count[c];i++) if (b->srv[i]) ID3D11ShaderResourceView_Release(b->srv[i]);
+            free(b->srv);
+        }
+        if (b->buf) ID3D11Buffer_Release(b->buf);
+        if (b->done) ID3D11Query_Release(b->done);
+        *b=(RingBank){0};
+        bank_limit[c]=n;
+        break;
+    }
+    fprintf(stderr,"[upload-banks] class=%u banks=%u bytes=%u\n",c,bank_limit[c],bd->ByteWidth);
+}
+static D3D11_MAP ring_rotate(u32 c) {
+    if (bank_limit[c]<2) return D3D11_MAP_WRITE_DISCARD;
+    RingBank *old=&banks[c][bank_index[c]];
+    if (old->used) {
+        ID3D11DeviceContext_End(ctx,(ID3D11Asynchronous *)old->done);
+        bank_index[c]=(bank_index[c]+1)%bank_limit[c];
+    }
+    RingBank *b=&banks[c][bank_index[c]];
+    rings[c].buf=b->buf;
+    rings[c].srv=b->srv;
+    if (b->used) {
+        BOOL finished=FALSE;
+        if (ID3D11DeviceContext_GetData(ctx,(ID3D11Asynchronous *)b->done,&finished,sizeof finished,D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK || !finished) {
+            bank_discard++;
+            return D3D11_MAP_WRITE_DISCARD;
+        }
+        bank_reuse++;
+    }
+    b->used=1;
+    return D3D11_MAP_WRITE_NO_OVERWRITE;
+}
+#endif
+
 static int rings_init(void) {
     D3D11_FEATURE_DATA_D3D11_OPTIONS o;
     memset(&o, 0, sizeof o);
@@ -3851,7 +4760,10 @@ static int rings_init(void) {
             sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
             if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)rings[c].buf, &sd, &rings[c].srv[i]))) return 0;
         }
-        rings[c].next = ring_count[c];   /* (the first upload discards) */
+#ifdef SSBU_TEST_COST
+        ring_bank_init(c,&bd);
+#endif
+        rings[c].next = ring_count[c];
     }
     fprintf(stderr, "[gfx] upload rings ready\n");
     return 1;
@@ -3874,10 +4786,16 @@ static ID3D11ShaderResourceView *ring_alloc(u32 size, u8 **dst, u32 *cls) {
     while (c < RING_CLASSES && ring_chunk[c] < size) c++;
     if (c == RING_CLASSES || rings_ok != 1) return NULL;
     D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (rings[c].next >= ring_count[c]) { rings[c].next = 0; rings[c].gen++; how = D3D11_MAP_WRITE_DISCARD; }
+    if (rings[c].next >= ring_count[c]) { rings[c].next = 0; rings[c].gen++;
+#ifdef SSBU_TEST_COST
+        how=ring_rotate(c);
+#else
+        how=D3D11_MAP_WRITE_DISCARD;
+#endif
+    }
     u32 i = rings[c].next++;
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)rings[c].buf, 0, how, 0, &m))) return NULL;
+    if (FAILED(UPLOAD_MAP(rings[c].buf, how, &m, "ring", ring_chunk[c]*ring_count[c]))) return NULL;
     *dst = (u8 *)m.pData + (size_t)i * ring_chunk[c];
     *cls = c;
     return rings[c].srv[i];
@@ -4062,11 +4980,156 @@ static ID3D11ShaderResourceView *upload_raw(int stage, u32 slot, const void *dat
         u->cap = cap;
     }
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)u->buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return NULL;
+    if (FAILED(UPLOAD_MAP(u->buf, D3D11_MAP_WRITE_DISCARD, &m, "slot", u->cap))) return NULL;
     if (data) memcpy(m.pData, data, size);
     else memset(m.pData, 0, size);
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)u->buf, 0);
     return u->srv;
+}
+
+/* ---- vertex pools: big vertex streams kept on the GPU ------------------------------------
+ * A stream's size runs to its limit register, and the game points many draws into one pool of
+ * vertex data with the pool's end as their limit: each draw's stream is from its own start to that
+ * end. Sent whole for every draw, that was ~270 KB a draw and 1.9 GB a frame on the screens after
+ * a match (1 fps). A pool is sent once - again only when its bytes change - and each draw gets a
+ * view into it at the 4 KiB step at or before its start, the rest of the way added to its
+ * attributes' offsets (as resident_view does). */
+#if defined(SSBU_PS5) && !defined(PS5_NO_PERF52A)
+#define PS5_PERF52A
+#define POOLS 64
+#else
+#define POOLS 16
+#endif
+#define POOL_MAX (4u << 20)
+#define POOL_STEP 4096u
+typedef struct { u64 base, end, guest; u32 bytes, cap; ID3D11Buffer *buf; ID3D11ShaderResourceView **views; u8 *copy; u64 batch, seq, used; } Pool;
+static Pool pools[POOLS];
+static u64 pool_clock;
+
+static void pool_views_drop(Pool *p) {
+    for (u32 k = 0; p->views && k < p->cap / POOL_STEP; k++)
+        if (p->views[k]) { ID3D11ShaderResourceView_Release(p->views[k]); p->views[k] = NULL; }
+}
+
+static void pool_free(Pool *p) {
+    pool_views_drop(p);
+    if (p->buf) ID3D11Buffer_Release(p->buf);
+    free(p->views);
+    free(p->copy);
+    memset(p, 0, sizeof *p);
+}
+
+#ifdef PS5_PERF52A
+/* PERF52A: a match draws from about 29 big vertex streams a frame, one after another: with 16 pools every one had been
+ * given up before it was needed again, and all were copied twice every frame though nothing had changed.
+ * P52A(...): code only there with it. (reports: [perf52a], every 300 presented frames) */
+#define P52A(...) __VA_ARGS__
+#define POOLS_BYTES (64ull << 20)   /* all pools together (what 16 of POOL_MAX took) */
+static struct { u64 uses, same, equal, sent[4], sent_bytes, compared, dropped, ns; } p52a;
+static u32 pool_last;               /* the pool found last: most often the next one asked for too */
+
+/* Room for `cap` more bytes of pools: the least recently used go, but none this draw may be using (a draw asks for
+ * at most 32 streams; its views are bound only once all are found). */
+static void pools_make_room(const Pool *keep, u32 cap) {
+    for (;;) {
+        u64 total = cap;
+        Pool *lru = NULL;
+        for (u32 i = 0; i < POOLS; i++) {
+            total += pools[i].cap;
+            if (&pools[i] != keep && pools[i].buf && pools[i].used + 40 < pool_clock && (!lru || pools[i].used < lru->used)) lru = &pools[i];
+        }
+        if (total <= POOLS_BYTES || !lru) return;
+        pool_free(lru);
+        p52a.dropped++;
+    }
+}
+
+static void perf52a_report(void) {   /* (every 300 presented frames) */
+    u32 live = 0;
+    u64 bytes = 0;
+    for (u32 i = 0; i < POOLS; i++) { live += pools[i].buf != NULL; bytes += pools[i].cap; }
+    fprintf(stderr, "[perf52a] mode=1 uses=%llu same_submission=%llu compared_equal=%llu sent new=%llu grown=%llu moved=%llu changed=%llu "
+            "sent_kb=%llu compared_kb=%llu dropped=%llu pools=%u pools_kb=%llu us=%llu\n",
+            (unsigned long long)p52a.uses, (unsigned long long)p52a.same, (unsigned long long)p52a.equal,
+            (unsigned long long)p52a.sent[0], (unsigned long long)p52a.sent[1], (unsigned long long)p52a.sent[2], (unsigned long long)p52a.sent[3],
+            (unsigned long long)(p52a.sent_bytes >> 10), (unsigned long long)(p52a.compared >> 10),
+            (unsigned long long)p52a.dropped, live, (unsigned long long)(bytes >> 10), (unsigned long long)(p52a.ns / 1000));
+    memset(&p52a, 0, sizeof p52a);
+}
+#else
+#define P52A(...)
+#endif
+
+/* A view of the pool holding the stream [va, va + size) and how far into it the stream starts
+ * (*skip); NULL for a stream that is not big, or not in one mapping. */
+static ID3D11ShaderResourceView *upload_pool(u64 va, u32 size, u32 *skip) {
+    if (size <= REUSE_MAX || size > POOL_MAX) return NULL;
+    u64 end = va + size, base = va & ~(u64)(POOL_STEP - 1);
+    u64 g = gpu_va_to_guest(base);
+    if (!g || gpu_va_to_guest(end - 1) != g + (end - 1 - base)) return NULL;
+    Pool *p = NULL, *old = &pools[0];
+    P52A(p52a.uses++; if (pools[pool_last].buf && pools[pool_last].end == end) p = &pools[pool_last];)
+    for (u32 i = 0; i < POOLS && !p; i++) {
+        if (pools[i].buf && pools[i].end == end) { p = &pools[i]; P52A(pool_last = i;) break; }
+        if (pools[i].used < old->used) old = &pools[i];
+    }
+    pool_clock++;
+    /* a new pool; or one met from further down (it grows to there), or now mapped elsewhere */
+    int send = !p || base < p->base || gpu_va_to_guest(p->base) != p->guest;
+    P52A(int why = !p ? 0 : base < p->base ? 1 : send ? 2 : 3;)
+    if (!p) p = old;
+    if (send) {
+        u64 lo = p->buf && p->end == end && p->base < base ? p->base : base;
+        u64 glo = gpu_va_to_guest(lo);
+        if (!glo || gpu_va_to_guest(end - 1) != glo + (end - 1 - lo)) { p->end = 0; return NULL; }
+        u32 bytes = (u32)(end - lo);
+        if (p->cap < bytes) {
+            pool_free(p);
+            u32 cap = 1u << 17;
+            while (cap < bytes) cap *= 2;
+            P52A(pools_make_room(p, cap);)
+            D3D11_BUFFER_DESC bd = {cap, D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
+                                    D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0};
+            if (FAILED(ID3D11Device_CreateBuffer(dev, &bd, NULL, &p->buf))) { p->buf = NULL; return NULL; }
+            p->views = calloc(cap / POOL_STEP, sizeof *p->views);
+            p->copy = malloc(cap);
+            p->cap = cap;
+            if (!p->views || !p->copy) { pool_free(p); return NULL; }
+        } else pool_views_drop(p);   /* (their places are from the old base) */
+        p->base = lo; p->end = end; p->guest = glo; p->bytes = bytes;
+    }
+    p->used = pool_clock;
+    const u8 *src = P(const u8, p->guest);
+    if (send || !untouched_since(p->batch, p->seq, p->guest, p->bytes)) {
+        P52A(u64 t52 = rt_clock_ns(); if (!send) p52a.compared += p->bytes;)
+        if (!send) gfx_stat_reuse_compared += p->bytes;
+        if (send || memcmp(src, p->copy, p->bytes)) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(UPLOAD_MAP(p->buf, D3D11_MAP_WRITE_DISCARD, &m, "pool", p->cap))) { p->end = 0; return NULL; }
+            memcpy(p->copy, src, p->bytes);
+            memcpy(m.pData, p->copy, p->bytes);
+            ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)p->buf, 0);
+            gfx_stat_upload_bytes += p->bytes;
+            gfx_stat_upload_kind[1] += p->bytes;
+            P52A(p52a.sent[why]++; p52a.sent_bytes += p->bytes;)
+        } else { gfx_stat_reused++; P52A(p52a.equal++;) }
+        p->batch = gpu_stat_batches;
+        p->seq = wrote_seq;
+        P52A(p52a.ns += rt_clock_ns() - t52;)
+    } else { gfx_stat_reused++; P52A(p52a.same++;) }
+    u32 k = (u32)((base - p->base) / POOL_STEP);
+    if (!p->views[k]) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd;
+        memset(&sd, 0, sizeof sd);
+        sd.Format = DXGI_FORMAT_R32_TYPELESS;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+        sd.BufferEx.FirstElement = k * (POOL_STEP / 4);
+        sd.BufferEx.NumElements = (p->cap - k * POOL_STEP) / 4;
+        sd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+        if (FAILED(ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)p->buf, &sd, &p->views[k]))) { p->views[k] = NULL; return NULL; }
+    }
+    *skip = (u32)(va - base);
+    return p->views[k];
 }
 
 static ID3D11Buffer *params_buffer, *index_buffer;
@@ -4122,6 +5185,9 @@ typedef struct Resident {
      * tail_taken): where all it holds of a range is the CPU's, guest memory there is the same. */
     u64 wrote_seen, wrote_frame;
     u8 head_taken, tail_taken;
+#if defined(SSBU_PS5) && !defined(PS5_NO_FIX51)
+    struct Edge51 { u64 seen, full, busy; u32 streak; } edge51[2];   /* the first and last page (edge51_look) */
+#endif
 } Resident;
 static Resident residents[512];
 static u32 nresidents;
@@ -4130,6 +5196,166 @@ extern u64 gpu_stat_batches;
 static int watched(u64 g, u64 size);
 
 /* (the write watch's stamps: gpu_watch.h) */
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_FIX51)
+#define PS5_FIX51
+#include "kernel_watch.h"   /* (kernel_write_watch) */
+/* FIX51_FAST: the write watch, asked by the chunk . Under the renderer's lock.
+ * gpu_watch.c's watch_take asks page range by page range, resetting (an mprotect each) as it goes, and takes a
+ * failed query for "nothing written". Here:
+ *  - the watch is asked a 2 MB chunk at a time, once per epoch: an epoch ends with each submission, present, and
+ *    write by the command stream or the copy engine (wrote_seq).
+ *  - from its third report on a page is compared by a hash: a neighbour on its 16 KB host page written is no news.
+ *  - host pages found written WATCH51_STREAK times running are not protected again for WATCH51_HOT frames, but hashed.
+ *  - a failed query counts as written, rate limited (watch51_failed), and is logged.
+ *  - resident regions keep their whole pages the GPU's: a write beside one marks its page too (16 KB), and old
+ *    guest memory would go over the GPU's results. Their edge pages are read only if written, or every 32 frames. */
+#define WATCH51_CHUNK ((u64)WATCH_CHUNK << 12)
+#define WATCH51_STREAK 8     /* host pages found written so often running are hot ... */
+#define WATCH51_HOT 240u     /* ... for so many frames */
+_Static_assert(ALIAS_SIZE % WATCH51_CHUNK == 0 && WATCH_CHUNK == 512, "the watched area is whole chunks");
+typedef struct Watch51 {
+    u64 epoch, dirty[WATCH_CHUNK / 64];          /* the pages written, as last asked, not dealt with yet */
+    u64 hash[WATCH_CHUNK];                       /* a page's content when last found written (0: not known) */
+    u8 hits[WATCH_CHUNK];                        /* found written so often (up to 2) */
+    u8 streak[WATCH_CHUNK / 4];                  /* (a host page:) in so many frames running */
+    u32 last[WATCH_CHUNK / 4], hot[WATCH_CHUNK / 4];   /* the frame it was last found written; hot until this frame */
+} Watch51;
+static Watch51 *watch51[ALIAS_SIZE / WATCH51_CHUNK];
+static u64 watch51_wrote;   /* writes to guest memory of the renderer's own (with wrote_seq) */
+static struct {
+    u64 asks, queries, resets, written, same, stamped, hot, armed, query_ns, query_max, hash_ns;
+    u64 edges, edge_reads, edge_ns, tex, tex_bytes, cb, cb_bytes, in, in_bytes;
+} watch51_n;
+
+static u32 watch51_query(u32 flags, u64 g, u64 bytes, void **pages, ULONG_PTR *count) {
+    ULONG granularity;
+    u64 t0 = rt_clock_ns();
+    u32 rc = (u32)kernel_write_watch(WATCH_RENDERER, flags, P(void, g), bytes, pages, count, &granularity);
+    u64 ns = rt_clock_ns() - t0;
+    watch51_n.query_ns += ns;
+    if (ns > watch51_n.query_max) watch51_n.query_max = ns;
+    static u32 told;
+    if (rc && told++ < 8) fprintf(stderr, "[watch51] cannot ask about guest %#llx (host %p, %llu bytes)\n", (unsigned long long)g, P(void, g), (unsigned long long)bytes);
+    return rc;
+}
+
+/* Every bit of a page counts, and where it is: each step is one to one in what came before. */
+static u64 watch51_hash(u64 g) {
+    const u8 *p = P(u8, g);
+    u64 h[4] = {0x9E3779B97F4A7C15ull, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull};
+    for (u32 i = 0; i < 0x1000; i += 32)
+        for (u32 k = 0; k < 4; k++) {
+            u64 v;
+            memcpy(&v, p + i + 8 * k, 8);
+            v = (h[k] ^ v) * 0x9FB21C651E98DF25ull;
+            h[k] = v << 29 | v >> 35;
+        }
+    u64 r = 0;
+    for (u32 k = 0; k < 4; k++) { r = (r ^ h[k]) * 0xD6E8FEB86659FD93ull; r ^= r >> 32; }
+    return r ? r : 1;
+}
+
+static u32 watch51_next(const Watch51 *w, u32 i, u32 end) {   /* the first written page in [i, end), or end */
+    while (i < end) {
+        u64 bits = w->dirty[i / 64] >> (i % 64);
+        if (bits) { i += (u32)__builtin_ctzll(bits); return i < end ? i : end; }
+        i = (i / 64 + 1) * 64;
+    }
+    return end;
+}
+
+/* Take the write watch's news for guest pages [lo, hi) (page aligned, watched). compare: a page whose content is
+ * known and unchanged is no news. 0 if the watch could not be asked. */
+static int watch51_take(u64 lo, u64 hi, int compare) {
+    static void *pages[WATCH_CHUNK];
+    u64 epoch = 1 + gpu_stat_batches + gfx_stat_presented + wrote_seq + watch51_wrote;   /* (none of them ever falls) */
+    u32 frame = (u32)gfx_stat_presented;
+    u64 stamp = 0;
+    watch51_n.asks++;
+    for (u64 c = (lo - ALIAS_BASE) / WATCH51_CHUNK; ALIAS_BASE + c * WATCH51_CHUNK < hi; c++) {
+        u64 base = ALIAS_BASE + c * WATCH51_CHUNK;
+        Watch51 *w = watch51[c];
+        if (!w && !(w = watch51[c] = calloc(1, sizeof *w))) return 0;
+        if (w->epoch != epoch) {
+            ULONG_PTR count = WATCH_CHUNK;
+            watch51_n.queries++;
+            if (watch51_query(0, base, WATCH51_CHUNK, pages, &count)) return 0;
+            for (u32 k = 0; k < WATCH_CHUNK / 64; k++) w->dirty[k] = 0;
+            for (ULONG_PTR k = 0; k < count; k++) {
+                u32 i = (u32)(((u64)pages[k] - (u64)P(void, base)) >> 12);
+                w->dirty[i / 64] |= 1ull << (i % 64);
+            }
+            w->epoch = epoch;
+        }
+        u32 end = hi - base < WATCH51_CHUNK ? (u32)((hi - base) >> 12) : WATCH_CHUNK;
+        for (u32 i = watch51_next(w, lo > base ? (u32)((lo - base) >> 12) : 0, end); i < end;) {
+            /* a run of written pages, all hot or none (clean ones may lie between) */
+            int hot = w->hot[i / 4] > frame;
+            u32 last = i, next = i;
+            while ((next = watch51_next(w, next + 1, end)) < end && (w->hot[next / 4] > frame) == hot) last = next;
+            ULONG_PTR count = last - i + 1;
+            if (!hot) watch51_n.resets++;
+            /* (asked again just before their content is read: a page may have been given back meanwhile) */
+            if (watch51_query(hot ? 0 : WRITE_WATCH_FLAG_RESET, base + ((u64)i << 12), (u64)(last - i + 1) << 12, pages, &count)) return 0;
+            u64 t0 = rt_clock_ns();
+            for (ULONG_PTR k = 0; k < count; k++) {
+                u32 p = (u32)(((u64)pages[k] - (u64)P(void, base)) >> 12), h = p / 4;
+                watch51_n.written++;
+                if (hot) watch51_n.hot++;
+                else if (w->last[h] != frame) {
+                    watch51_n.armed++;
+                    w->streak[h] = frame - w->last[h] <= 2 ? w->streak[h] + 1 : 0;
+                    w->last[h] = frame;
+                    if (w->streak[h] >= WATCH51_STREAK) { w->hot[h] = frame + WATCH51_HOT; w->streak[h] = WATCH51_STREAK / 2; }
+                }
+                u64 was = w->hash[p];
+                if (compare && w->hits[p]) w->hash[p] = watch51_hash(base + ((u64)p << 12));
+                else {   /* (the first time, or not to be read: its content is not known from here on) */
+                    w->hash[p] = 0;
+                    if (compare) w->hits[p] = 1;
+                }
+                if (was && w->hash[p] == was) { watch51_n.same++; continue; }
+                watch51_n.stamped++;
+                if (!watch_chunks[c] && !(watch_chunks[c] = calloc(1, sizeof(WatchChunk)))) return 0;
+                if (!stamp) stamp = ++watch_clock;
+                watch_chunks[c]->page[p] = watch_chunks[c]->newest = stamp;
+            }
+            watch51_n.hash_ns += rt_clock_ns() - t0;
+            for (u32 k = i; k <= last; k++) w->dirty[k / 64] &= ~(1ull << (k % 64));
+            i = next;
+        }
+    }
+    return 1;
+}
+
+/* FIX51: the watch could not be asked: written, as far as anyone can tell (rate limited). */
+#define WATCH51_FAILED (1ull << 63)
+#define WATCH51_FRAMES 30u
+#define WATCH51_BYTES (4ull << 20)
+static int watch51_failed(u64 size, u64 *seen) {
+    static u64 frame = ~0ull, bytes;
+    if (*seen & WATCH51_FAILED && gfx_stat_presented - (*seen & ~WATCH51_FAILED) < WATCH51_FRAMES) return 0;
+    if (frame != gfx_stat_presented) { frame = gfx_stat_presented; bytes = 0; }
+    if (bytes && bytes + size > WATCH51_BYTES) return 0;   /* (asked again next time) */
+    bytes += size;
+    *seen = WATCH51_FAILED | gfx_stat_presented;
+    return 1;
+}
+
+/* (as gpu_watch.h's; after a failure, written once more) */
+static int watch51_written(u64 g, u64 size, u64 *seen) {
+    u64 lo = g & ~0xFFFull, hi = (g + size + 0xFFF) & ~0xFFFull;
+    if (!watch51_take(lo, hi, 1)) return watch51_failed(size, seen);
+    int written = *seen & WATCH51_FAILED || watch_next(lo, hi, *seen) < hi;
+    *seen = watch_clock;
+    return written;
+}
+#define watch_written watch51_written
+#define WATCH51_COUNT(kind, bytes) (watch51_n.kind++, watch51_n.kind##_bytes += (bytes))
+#else
+#define WATCH51_COUNT(kind, bytes) ((void)0)
+#endif
 
 /* Views and buffers given up during a frame may still be in this frame's bindings (or the
  * arrays they are being collected in): they are released after the present. */
@@ -4217,9 +5443,45 @@ static int resident_take_edge(Resident *r, u64 g, u8 *was, u32 n, u8 *taken) {
  * memory). Not over its partial pages: they are compared by content instead. */
 static void resident_watch_reset(Resident *r) {
     u64 lo = (r->guest + 0xFFF) & ~0xFFFull, hi = (r->guest + r->size) & ~0xFFFull;
+#ifdef PS5_FIX51
+    watch51_wrote++;   /* (what the caller has just written to guest memory is news) */
+    (void)lo; (void)hi;   /* (nobody asks about the whole pages: not protected) */
+#else
     if (lo < hi) watch_take(lo, hi);
+#endif
     r->seen = watch_clock;
 }
+
+#ifdef PS5_FIX51
+/* FIX51: is the region's partial page (tail: its last, else its first) to be read and compared? Only if it was
+ * written since, by the watch; and every 32 frames, whatever that says. */
+static int edge51_look(Resident *r, int tail) {
+    struct Edge51 *e = &r->edge51[tail];
+    u64 lo = (tail ? r->guest + r->size - r->tail : r->guest) & ~0xFFFull;
+    if (!(tail ? r->tail : r->head)) return 0;
+    watch51_n.edges++;
+    int look = 0;
+    if (gfx_stat_presented >= e->full) { e->full = gfx_stat_presented + 32; look = 1; }
+    if (gfx_stat_presented < e->busy) look = 1;
+    else {   /* (never read from here: its memory may be gone, which only the guarded read stands) */
+        int news = !watch51_take(lo, lo + 0x1000, 0) || watch_next(lo, lo + 0x1000, e->seen) < lo + 0x1000;
+        e->seen = watch_clock;
+        e->streak = news ? e->streak + 1 : 0;
+        if (e->streak >= WATCH51_STREAK) { e->busy = gfx_stat_presented + WATCH51_HOT; e->streak = 0; }
+        look |= news;
+    }
+    watch51_n.edge_reads += (u64)look;
+    return look;
+}
+static int edge51_take(Resident *r) {   /* 0 if its memory is gone */
+    u64 t0 = rt_clock_ns();
+    int ok = (!edge51_look(r, 0) || resident_take_edge(r, r->guest, r->edge, r->head, &r->head_taken)) &&
+             (!edge51_look(r, 1) || resident_take_edge(r, r->guest + r->size - r->tail, r->edge + r->head, r->tail, &r->tail_taken));
+    if (!ok) r->edge51[0].full = r->edge51[1].full = 0;   /* (looked at again until it is back) */
+    watch51_n.edge_ns += rt_clock_ns() - t0;
+    return ok;
+}
+#endif
 
 /* Has the CPU written guest memory inside the region since its GPU copy last took it? Pages
  * wholly inside that it wrote (the write watch says) are taken from guest memory. The partial
@@ -4241,6 +5503,10 @@ static void resident_sync(Resident *r, int every_frame) {
     if (no_pages < 0) no_pages = getenv("SSBU_NO_RESIDENT_PAGES") != NULL;
     if (no_pages || (!every_frame && r->checked == gpu_stat_batches) || !r->edge || !watched(r->guest, r->size)) return;
     r->checked = gpu_stat_batches;
+#ifdef PS5_FIX51
+    (void)edge51_take(r);   /* (whole pages stay the GPU's: see FIX51) */
+    return;
+#endif
     if (!resident_take_edge(r, r->guest, r->edge, r->head, &r->head_taken) ||
         !resident_take_edge(r, r->guest + r->size - r->tail, r->edge + r->head, r->tail, &r->tail_taken))
         return;   /* (its memory is gone: left alone; once mapped again its bytes differ, and are taken) */
@@ -4284,6 +5550,9 @@ static int resident_cpu_owned(Resident *r, u64 va, u64 bytes) {
     u64 p = glo & ~0xFFFull, end = (ghi + 0xFFF) & ~0xFFFull;
     if (p < wlo) p = wlo;
     if (end > whi) end = whi;
+#ifdef PS5_FIX51
+    if (p < end) return 0;   /* (whole pages stay the GPU's) */
+#endif
     for (; p < end; p += 0x1000) {
         u64 i = (p - ALIAS_BASE) >> 12;
         const WatchChunk *c = watch_chunks[i / WATCH_CHUNK];
@@ -4604,7 +5873,7 @@ static void texture_ask(Texture *t) {
     if (!t->watched || t->stale || t->asked == gfx_stat_presented) return;
     t->asked = gfx_stat_presented;
     u64 t0 = rt_clock_ns();
-    if (watch_written(t->guest, t->size, &t->seen)) t->stale = 1;
+    if (watch_written(t->guest, t->size, &t->seen)) { t->stale = 1; WATCH51_COUNT(tex, t->size); }
     watch_time(rt_clock_ns() - t0);
 }
 
@@ -4629,6 +5898,22 @@ static void note_writes(void) {
     }
     watch_time(rt_clock_ns() - t0);
 }
+
+#ifdef PS5_FIX51
+static void watch51_report(void) {   /* (every 300 presented frames) */
+    static u64 batches;
+    #define N51(x) (unsigned long long)watch51_n.x
+    fprintf(stderr, "[watch51] frame=%llu submissions=%llu asks=%llu queries=%llu resets=%llu query_us=%llu query_max_us=%llu pages written=%llu same=%llu news=%llu hot=%llu "
+                    "host pages armed=%llu compare_us=%llu\n", (unsigned long long)gfx_stat_presented, (unsigned long long)(gpu_stat_batches - batches), N51(asks), N51(queries),
+            N51(resets), N51(query_ns) / 1000, N51(query_max) / 1000, N51(written), N51(same), N51(stamped), N51(hot), N51(armed), N51(hash_ns) / 1000);
+    fprintf(stderr, "[watch51] frame=%llu regions=%u edges asked=%llu read=%llu edge_us=%llu; read again: textures=%llu (%llu KB) constants=%llu (%llu KB) inputs=%llu (%llu KB)\n",
+            (unsigned long long)gfx_stat_presented, nresidents, N51(edges), N51(edge_reads), N51(edge_ns) / 1000, N51(tex), N51(tex_bytes) >> 10, N51(cb), N51(cb_bytes) >> 10,
+            N51(in), N51(in_bytes) >> 10);
+    #undef N51
+    batches = gpu_stat_batches;
+    memset(&watch51_n, 0, sizeof watch51_n);
+}
+#endif
 
 /* A sparse checksum of guest memory, to notice when a texture's pixels change. */
 static u64 sample_hash(u64 g, u64 size) {
@@ -4900,9 +6185,15 @@ static ID3D11Texture2D *unpack_texture(ID3D11Texture2D *bc, const TextureDesc *d
 
 static int rt565_swapped_now;   /* get_texture's last: a B5G6R5 target read through a B5G6R5 header (gpu_texture.h) */
 static int draw_reads_wide;   /* (SSBU_ASPECT: the draw being bound samples a widened target) */
+#if defined(SSBU_PS5) && !defined(PS5_NO_TEXREPL)
+#include "gpu_texrepl.h"   /* (TEXREPL: 2x textures from a pack) */
+#endif
 static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, float *scale) {
     TextureDesc d;
     *scale = 1.0f;
+#ifdef TEXREPL46
+    texrepl46_pump();
+#endif
     int ok = tic_decode(tic, &d);
     u64 g = gpu_va_to_guest(d.address);
     if (!g) return NULL;
@@ -4922,6 +6213,10 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
     if (rt && rt->wide > 1.0f) draw_reads_wide = 1;
     if (rt && rt->depth) depth_sampled_now = rt;
     rt565_swapped_now = rt && !rt->depth && ok && rt565_read_swaps(rt->format, d.format);
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG55S)
+    if (rt && ok && (shader_type == TEX_ARRAY_2D || shader_type == TEX_CUBE || shader_type == TEX_ARRAY_CUBE)) state55(S55_VIEW, "address, shader's type, format", g, shader_type, d.format);
+    if (rt && ok && d.levels > 1) state55(S55_LEVELS, "address, levels, size", g, d.levels, (u64)d.width << 32 | d.height);
+#endif
     if (rt) { *scale = rt->sx; return surface_srv(rt, (int)d.srgb); }
     if (ok && d.astc && d.type == TIC_3D) ok = 0;
     if (!ok || d.type == TIC_1D_BUFFER || d.bytes == 0) { warn_texture(&d); return NULL; }
@@ -4934,7 +6229,14 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
     if (hit) {
         if (watch) texture_ask(hit);
         if (watch ? !hit->stale : hit->sample_hash == sh) {
+#ifdef TEXREPL46
+            ID3D11Texture2D *was = hit->tex;
+#endif
             if (hit->dec) apply_ready_decode(hit);   /* (its decode finished since: the decoded copy draws now) */
+#ifdef TEXREPL46
+            texrepl46_moved(hit, was);
+            *scale = texrepl46_scale(hit);
+#endif
             hit->used = ++tick;
             return hit->srv;
         }
@@ -4950,6 +6252,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
     static u32 most;   /* SSBU_TEXTURES: fewer textures kept (1 to 4096; a test of what they cost) */
     if (!most) { const char *e = getenv("SSBU_TEXTURES"); most = e && atoi(e) > 0 && atoi(e) < 4096 ? (u32)atoi(e) : 4096; }
     if (!t) t = ntextures < most ? &textures[ntextures++] : lru;
+#ifdef TEXREPL46
+    texrepl46_drop(t, t == hit);   /* (its replacement goes first) */
+#endif
     if (t->srv) { decode_cancel(&t->dec); ID3D11ShaderResourceView_Release(t->srv); ID3D11Texture2D_Release(t->tex); t->srv = NULL; }
     if (t != hit) { t->guest = g; memcpy(t->tic, tic, 32); texture_index_add(t); }
     t->dec = NULL;   /* (a slot's pending decode was cancelled above when it had one) */
@@ -5002,6 +6307,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
         cpu_bc = srgb_bc_nvn(d.dxgi);
         punch_only = d.width > 512 || d.height > 512;
     }
+#ifdef TEXREPL46
+    texrepl46_begin(&d, layers, t, cpu_bc != 0);
+#endif
     D3D11_SUBRESOURCE_DATA *init = calloc(levels * layers, sizeof *init);
     u8 **mem = calloc(levels * layers, sizeof *mem);
     for (u32 layer = 0; layer < layers; layer++)
@@ -5015,6 +6323,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
             if (pbh < bh) pbh = bh;
             u8 *buf = pbw > bw || pbh > bh ? calloc(1, (size_t)pbw * pbh * d.bytes + 64) : malloc((size_t)bw * bh * d.bytes + 64);
             texture_read(&d, g, layer, l, buf);
+#ifdef TEXREPL46
+            if (texrepl46_mode && l == 0) texrepl46_level0(buf, (size_t)bw * bh * d.bytes);
+#endif
             for (u32 y = bh; pbw > bw && y-- > 0;)   /* rows spread out to the wider pitch, from the last */
                 memmove(buf + (size_t)y * pbw * d.bytes, buf + (size_t)y * bw * d.bytes, (size_t)bw * d.bytes);
             for (u32 y = 0; pbw > bw && y < bh; y++) memset(buf + ((size_t)y * pbw + bw) * d.bytes, 0, (size_t)(pbw - bw) * d.bytes);
@@ -5023,6 +6334,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
             init[layer * levels + l] = (D3D11_SUBRESOURCE_DATA){buf, pbw * d.bytes, pbw * pbh * d.bytes};
             mem[layer * levels + l] = buf;
         }
+#ifdef TEXREPL46
+    if (cpu_bc && texrepl46_instead(&d, levels, shader_type)) cpu_bc = 0;   /* (the pack has this one: no repair) */
+#endif
     AsyncDecode *adec = NULL;
     int astc_failed = 0;
     if (cpu_bc) {
@@ -5094,6 +6408,9 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
             free(adec);   /* (never queued; its blocks are mem, freed below) */
         }
     }
+#ifdef TEXREPL46
+    if (texrepl46_mode == 2 && mem) { texrepl46_kept = mem[0]; mem[0] = NULL; }   /* (to the worker, to be hashed) */
+#endif
     if (mem) for (u32 i = 0; i < levels * layers; i++) free(mem[i]);
     free(mem);
     free(init);
@@ -5130,6 +6447,10 @@ static ID3D11ShaderResourceView *get_texture(const u32 *tic, u32 shader_type, fl
     t->guest = g; t->size = size; t->watched = watch; t->stale = 0; t->asked = gfx_stat_presented;
     memcpy(t->tic, tic, 32); t->sample_hash = sh; t->used = ++tick;
     gfx_stat_textures++;
+#ifdef TEXREPL46
+    texrepl46_created(t, &d, levels, sd.ViewDimension);
+    *scale = texrepl46_scale(t);
+#endif
     return t->srv;
 }
 
@@ -5406,7 +6727,7 @@ static ID3D11ShaderResourceView *kept_cb(u64 va, u32 size) {
      * guest may have unmapped since - the driver would fault reading it) */
     if (e && e->guest == g && ((e->checked == gpu_stat_batches && !e->stale) || kept_mapped(va, g, size) == e->mapped)) {
         if (e->checked != gpu_stat_batches) {   /* first use in this submission: has the CPU written it since? */
-            if (watch_written(g, e->mapped, &e->seen)) e->stale = 1;
+            if (watch_written(g, e->mapped, &e->seen)) { e->stale = 1; WATCH51_COUNT(cb, e->mapped); }
             e->checked = gpu_stat_batches;
         }
         if (e->stale) {   /* take it all again */
@@ -5952,6 +7273,19 @@ static void mixed_targets(Surface *const rts[8], const Surface *zsf, ID3D11Rende
     gfx_stat_standin_draws++;
 }
 
+#ifdef PS5_FRAME_GEN
+static __thread u64 draw41;            /* (traces) the final draw, and the picture queued last before it */
+static __thread unsigned following42;
+#include "ps5/fg/layer.h"
+#include "ps5/fg/layer_menu.h"
+void draw_stage(const char *tag);      /* (the bridge) */
+void draw_stage(const char *tag) { cost_step(tag); }
+#endif
+
+#ifdef PS5_PARAMS_RING
+#include "ps5/params_ring.h"
+#endif
+
 /* After the draw: what it drew into each stand-in, into its target. */
 static void standins_back(Surface *const rts[8], Standin *const standin[8]) {
     for (u32 i = 0; i < 8; i++) {
@@ -5961,15 +7295,195 @@ static void standins_back(Surface *const rts[8], Standin *const standin[8]) {
     }
 }
 
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+/* BUG67S: a draw into s: unblended over all of it, it is fresh; blended, how long since it was? */
+static void clear67_drawn(const Surface *s, int blend, const D3D11_VIEWPORT *vp, const D3D11_RECT *r, u32 vertices, const char *ps) {
+    if (!s) return;
+    u32 i = (u32)(s - surfaces);
+    if (kept67[i].guest != s->guest || kept67[i].width != s->width || kept67[i].height != s->height) { clear67_fresh(s); return; }   /* first met */
+    if (!blend) {
+        if (vp->TopLeftX <= 1 && vp->TopLeftY <= 1 && vp->TopLeftX + vp->Width >= (float)s->hw - 1 && vp->TopLeftY + vp->Height >= (float)s->hh - 1 &&
+            r->left <= 0 && r->top <= 0 && r->right >= (LONG)s->hw && r->bottom >= (LONG)s->hh) clear67_fresh(s);
+        return;
+    }
+    u64 age = gfx_stat_presented - kept67[i].fresh;
+    if (age < 30 || age < kept67[i].run) return;
+    kept67[i].run = age > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)age;
+    kept67[i].vertices = vertices;
+    kept67[i].r = *r;
+    snprintf(kept67[i].ps, sizeof kept67[i].ps, "%s", ps);
+}
+#endif
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_VIEW65A)
+/* VIEW65: is entry i of the guest's viewports (1) or scissors (2) another than entry 0? */
+static u32 view65_differs(const u32 *regs, u32 i) {
+    u32 d = 0;
+    if (!i || i > 15) return 0;
+    for (u32 k = 0; k < 6; k++) if (f32_of(regs[M_VIEWPORT_SCALE(i) + k]) != f32_of(regs[M_VIEWPORT_SCALE(0) + k])) d = 1;
+    const u32 *a = &regs[M_SCISSOR(0)], *b = &regs[M_SCISSOR(i)];
+    if ((a[0] ^ b[0]) & 1 || (a[0] & 1 && (a[1] != b[1] || a[2] != b[2]))) d |= 2;
+    return d;
+}
+static int view65_unset(const u32 *regs, u32 i) {
+    return f32_of(regs[M_VIEWPORT_SCALE(i)]) == 0 || f32_of(regs[M_VIEWPORT_SCALE(i) + 1]) == 0;
+}
+/* VIEW65A: the draws counted, and the instances of one draw call put together (each is a draw here). */
+static struct { u64 draws, index, later, viewport, scissor, unset, based; u32 most; } count65;
+static struct { const Shader *vs; u64 frame; u32 n, w, h, base, differs, viewport[16][6], scissor[16][3]; } run65;
+static void view65_run_end(void) {
+    static struct { const Shader *vs; u32 n; } seen[2][32];
+    static u32 nseen[2];
+    const Shader *vs = run65.vs;
+    run65.vs = NULL;
+    if (!vs || run65.n < 2) return;
+    u32 group = run65.differs != 0;
+    for (u32 i = 0; i < nseen[group]; i++) if (seen[group][i].vs == vs && seen[group][i].n == run65.n) return;
+    if (nseen[group] == 32) return;
+    seen[group][nseen[group]].vs = vs;
+    seen[group][nseen[group]++].n = run65.n;
+    char text[3000];
+    int at = 0;
+    text[0] = 0;
+    for (u32 i = 0; i < run65.n && i < 16 && at < (int)sizeof text - 200; i++) {
+        const u32 *v = run65.viewport[i], *s = run65.scissor[i];
+        float sx = f32_of(v[0]), sy = f32_of(v[1]);
+        at += snprintf(text + at, sizeof text - (size_t)at, " | %u: vp %g,%g %gx%g z %g%+g sc ", i, f32_of(v[3]) - fabsf(sx), f32_of(v[4]) - fabsf(sy),
+                       2 * sx, 2 * sy, f32_of(v[5]), f32_of(v[2]));   /* (a negative size: mirrored) */
+        if (s[0] & 1) at += snprintf(text + at, sizeof text - (size_t)at, "%u,%u-%u,%u", s[1] & 0xFFFF, s[2] & 0xFFFF, s[1] >> 16, s[2] >> 16);
+        else at += snprintf(text + at, sizeof text - (size_t)at, "off");
+    }
+    fprintf(stderr, "[view65] program %s hash=%016llx instances=%u frame=%llu target=%ux%u base_instance=%u viewport=%s scissor=%s%s\n", vs->name,
+            (unsigned long long)vs->hash, run65.n, (unsigned long long)run65.frame, run65.w, run65.h, run65.base,
+            run65.differs & 1 ? "differs" : "same", run65.differs & 2 ? "differs" : "same", text);
+}
+static void view65_count(const u32 *regs, const Shader *vs, u32 instance, u32 w, u32 h) {
+    count65.draws++;
+    if (!vs->view65) return;
+    u32 d = view65_differs(regs, instance);
+    count65.index++;
+    count65.later += instance != 0;
+    count65.viewport += d & 1;
+    count65.scissor += d >> 1;
+    count65.unset += instance && instance < 16 && view65_unset(regs, instance);
+    count65.based += regs[M_GLOBAL_BASE_INSTANCE] != 0;
+    if (instance > count65.most) count65.most = instance;
+    if (run65.vs != vs || !instance || instance + 1 < run65.n) {   /* another draw call */
+        view65_run_end();
+        run65.vs = vs; run65.n = 0; run65.differs = 0;
+        run65.w = w; run65.h = h; run65.base = regs[M_GLOBAL_BASE_INSTANCE];
+        run65.frame = gfx_stat_presented;
+    }
+    for (u32 i = run65.n; i <= instance && i < 16; i++) {
+        memcpy(run65.viewport[i], &regs[M_VIEWPORT_SCALE(i)], sizeof run65.viewport[i]);
+        memcpy(run65.scissor[i], &regs[M_SCISSOR(i)], sizeof run65.scissor[i]);
+    }
+    run65.differs |= d;
+    run65.n = instance + 1;
+}
+#ifndef PS5_NO_NEXT68
+void gpu_next68(u64 *draws, u64 *same, u32 *why, u32 *times);   /* (gpu.c) */
+#endif
+static void view65_report(void) {
+    view65_run_end();
+    char next68[120] = "";
+#ifndef PS5_NO_NEXT68
+    /* NEXT68: draws that are further instances of the one before; those with nothing else changed; for the others, the
+     * method that most often changed first */
+    u64 next = 0, same = 0;
+    u32 why = 0, times = 0;
+    gpu_next68(&next, &same, &why, &times);
+    snprintf(next68, sizeof next68, " instance_next=%llu mergeable=%llu changed_most=%#x:%u", (unsigned long long)next, (unsigned long long)same, why, times);
+#endif
+    fprintf(stderr, "[view65] frame=%llu draws=%llu with_index=%llu instances_ge1=%llu differing_viewport=%llu differing_scissor=%llu max_instance=%u "
+            "unset_viewport=%llu base_instance=%llu%s\n", (unsigned long long)gfx_stat_presented, (unsigned long long)count65.draws,
+            (unsigned long long)count65.index, (unsigned long long)count65.later, (unsigned long long)count65.viewport,
+            (unsigned long long)count65.scissor, count65.most, (unsigned long long)count65.unset, (unsigned long long)count65.based, next68);
+    memset(&count65, 0, sizeof count65);
+}
+#endif
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_MERGE68)
+/* MERGE68 (gpu.c counts the instances of a draw, and asks for them all at once): one instanced draw where that is sure to give what
+ * the separate draws gave. SV_InstanceID counts from 0 in each draw, and the vertex programs add it to params.base[1], where
+ * the instance counter went: instance k of one draw reads what draw k read. Not so, and drawn one by one as before:
+ *   divisor     an attribute stepping every several instances (the separate draws step it by each one)
+ *   stencil     faces drawn apart: all the front ones of the run would come before all the back ones
+ *   viewport    a vertex program that writes the viewport index
+ *   stores      a program that writes memory
+ *   standin     targets of several sizes, copied back after each draw
+ *   layer       a triangle without blending: the frame generation looks for the frame's last draw among them
+ *   debug       draws logged, probed or drawn with another program
+ *   skipped     not drawn at all (a program not ready, no target): each instance is tried, as before */
+enum { WHY68_DIVISOR, WHY68_STENCIL, WHY68_VIEWPORT, WHY68_STORES, WHY68_STANDIN, WHY68_LAYER, WHY68_DEBUG, WHY68_SKIPPED, WHY68_KINDS };
+extern u32 gfx_draw_run;                 /* (gpu.c) */
+static u32 run68_left = 1, run68_done;   /* instances still to draw; how many of them the last draw drew */
+static u32 run68_why;
+static int run68_later;                  /* not the run's first draw: a further instance, whatever BEGIN says */
+static struct { u64 runs, saved, why[WHY68_KINDS], lost[WHY68_KINDS]; u32 longest; } count68;
+static u64 report68;
+static void merge68_report(void) {
+    if (gfx_stat_presented < report68) return;
+    report68 = gfx_stat_presented - gfx_stat_presented % 300 + 300;
+    static const char *const name[WHY68_KINDS] = {"divisor", "stencil", "viewport", "stores", "standin", "layer", "debug", "skipped"};
+    char text[400];
+    int at = 0;
+    text[0] = 0;
+    for (u32 i = 0; i < WHY68_KINDS; i++)
+        at += snprintf(text + at, sizeof text - (size_t)at, " %s=%llu/%llu", name[i], (unsigned long long)count68.why[i], (unsigned long long)count68.lost[i]);
+    fprintf(stderr, "[merge68] frame=%llu runs=%llu saved=%llu longest=%u not_merged(runs/draws):%s\n", (unsigned long long)gfx_stat_presented,
+            (unsigned long long)count68.runs, (unsigned long long)count68.saved, count68.longest, text);
+    memset(&count68, 0, sizeof count68);
+}
+static void draw_instances(const u32 *regs, const CbBinding cb[STAGES][18], int indexed);
 void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
+    u32 left = gfx_draw_run;
+    gfx_draw_run = 1;   /* (taken) */
+    merge68_report();
+    run68_later = 0;
+    do {
+        run68_left = left;
+        run68_done = 1;                /* (also of a draw left out) */
+        run68_why = WHY68_SKIPPED;     /* (unless it gets as far as deciding) */
+        draw_instances(regs, cb, indexed);
+        if (run68_done > 1) {
+            count68.runs++;
+            count68.saved += run68_done - 1;
+            if (run68_done > count68.longest) count68.longest = run68_done;
+        } else if (left > 1 && !run68_later) { count68.why[run68_why]++; count68.lost[run68_why] += left - 1; }
+        left -= run68_done;
+        run68_later = 1;
+    } while (left);
+    run68_left = 1;
+    run68_later = 0;
+}
+#define run68_instances run68_done
+static void draw_instances(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
+#else
+#define run68_instances 1u
+void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
+#endif
+#ifdef PS5_FRAME_GEN
+    TRACE_JOB(gfx);
+#endif
     if (!enter()) return;
+#ifdef PS5_FRAME_GEN
+    TRACE_JOB(gfxlocked);
+    cost_step("flush");
+#endif
     kept_flush();
     if (draw_logging) save_sampled();
     static int state_known;
     if (!state_known) { forget_draw_state(); state_known = 1; }
+#ifdef SSBU_TEST_COST
+    cost_step("shaders");
+#endif
     rings_start_draw();
     dump_shaders(regs);
     u32 begin = regs[M_BEGIN];
+#if defined(SSBU_PS5) && !defined(PS5_NO_MERGE68)
+    if (run68_later) begin |= 1u << 26;
+#endif
     if (begin & (1u << 26)) instance_counter++;
     else if (!(begin & (1u << 27))) instance_counter = 0;
 
@@ -6000,11 +7514,17 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     /* no fragment stage (depth only: shadow maps, depth pre-passes) draws with no pixel shader */
     if (!vs || (ps_g && !ps) || topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         gfx_stat_skipped++;
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG55S)
+        if (topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) state55(S55_TOPOLOGY, "topology, vertices, indices", begin & 0xFFFF, regs[M_VERTEX_ARRAY_COUNT], regs[M_DRAW_INDEX_COUNT]);
+#endif
         if (topo == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) gfx_skip_topology++; else gfx_skip_shader++;
         leave();
         return;
     }
 
+#ifdef SSBU_TEST_COST
+    cost_step("targets");
+#endif
     /* render targets */
     ID3D11RenderTargetView *rtv[8] = {0};
     ID3D11DepthStencilView *dsv = NULL;
@@ -6066,6 +7586,9 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     /* (worked out in the game's pixels, then in the targets' own) */
     vp.TopLeftX *= rt_sx; vp.Width *= rt_sx;
     vp.TopLeftY *= rt_sy; vp.Height *= rt_sy;
+#ifdef PS5_FRAME_GEN
+    fg_draw_viewport(rts[0], zsf, &vp);
+#endif
     if (memcmp(&cur.vp, &vp, sizeof vp)) { ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp); cur.vp = vp; }
     params.fix[0] = sx < 0 ? -1.0f : 1.0f;
     params.fix[1] = sy < 0 ? 1.0f : -1.0f;
@@ -6097,6 +7620,9 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         if (memcmp(&cur.scissor, &r, sizeof r)) { ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &r); cur.scissor = r; }
     }
 
+#ifdef SSBU_TEST_COST
+    cost_step("state");
+#endif
     /* rasterizer, depth/stencil, blending */
     D3D11_RASTERIZER_DESC rd;
     memset(&rd, 0, sizeof rd);
@@ -6110,6 +7636,29 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     rd.DepthClipEnable = TRUE;
     rd.ScissorEnable = TRUE;
     if (gfx_debug() & 4) rd.CullMode = D3D11_CULL_NONE;
+#ifndef PS5_NO_BUG55C
+    {   /* BUG55C: polygon offset. The units register holds twice GL's; both APIs count in the depth format's smallest step. */
+        u32 kind55 = regs[M_FILL_MODE] == 0x1B01 ? 0x371 : 0x372, prim55 = regs[M_BEGIN] & 0xFFFF;
+        float slope55 = f32_of(regs[0x55B]), units55 = f32_of(regs[M_DEPTH_BIAS]) * 0.5f, clamp55 = f32_of(regs[0x61F]);
+        if ((regs[kind55] & 1) && prim55 >= 4 && dsv && (slope55 != 0 || units55 != 0) && fabsf(units55) < 1e9f) {
+            rd.DepthBias = (INT)(units55 < 0 ? units55 - 0.5f : units55 + 0.5f);
+            rd.SlopeScaledDepthBias = slope55;
+            rd.DepthBiasClamp = clamp55;
+            static u32 told55;
+            static float seen55[16][3];
+            u32 k = 0;
+            while (k < told55 && (seen55[k][0] != slope55 || seen55[k][1] != units55 || seen55[k][2] != clamp55)) k++;
+            if (k == told55 && told55 < 16) {
+                seen55[k][0] = slope55; seen55[k][1] = units55; seen55[k][2] = clamp55; told55++;
+                fprintf(stderr, "[bug55c] frame=%llu depth bias on: slope %g units %g clamp %g, target %ux%u\n", (unsigned long long)gfx_stat_presented,
+                        slope55, units55, clamp55, rt_w, rt_h);
+            }
+        }
+    }
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG55S)
+    state55_draw(regs, indexed, dsv != NULL, rt_w, rt_h);
+#endif
     ID3D11RasterizerState *rs = raster_state(&rd);
     if (cur.rs != rs) { ID3D11DeviceContext_RSSetState(ctx, rs); cur.rs = rs; }
 
@@ -6197,6 +7746,9 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
                 t->SrcBlendAlpha, t->DestBlendAlpha, t->BlendOpAlpha, regs[M_ALPHA_TEST] & 1, regs[M_ALPHA_FUNC], f32_of(regs[M_ALPHA_REF]));
     }
 
+#ifdef SSBU_TEST_COST
+    cost_step("streams");
+#endif
     /* vertex streams: each attribute the shader reads gets its stream's data at t18 + n */
     ID3D11ShaderResourceView *vsrv[32] = {0}, *stream_srv[32] = {0};
     u32 stream_skip[32];   /* (how far before the stream its view starts: added to its attributes' offsets) */
@@ -6238,7 +7790,18 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
         stream_skip[j] = 0;
         Resident *part = resident_overlapping_gpu(start, (u32)size);
-        if (!part && !draw_logging) { vsrv[n] = stream_srv[j] = upload_gpu(SHADER_VERTEX, 18 + n, start, (u32)size); continue; }
+        if (!part && !draw_logging) {
+            u32 skip = 0;
+            ID3D11ShaderResourceView *pv = upload_pool(start, (u32)size, &skip);
+            if (pv && off + skip <= 0x3FFF) {   /* (a view of the pool: from the step before the stream) */
+                vsrv[n] = stream_srv[j] = pv;
+                stream_skip[j] = skip;
+                params.attr[n][0] = fmt + (skip << 7);
+                continue;
+            }
+            vsrv[n] = stream_srv[j] = upload_gpu(SHADER_VERTEX, 18 + n, start, (u32)size);
+            continue;
+        }
         if (size > stream_cap) { stream_data = realloc(stream_data, size + 16); stream_cap = (u32)size; }
         read_gpu(start, (u32)size, stream_data);
         vsrv[n] = stream_srv[j] = part ? upload_composed(SHADER_VERTEX, 18 + n, start, stream_data, (u32)size) : NULL;
@@ -6313,15 +7876,22 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     }
     if (draw_logging && rt_wide > 1.0f) fprintf(stderr, "[draw]   aspect: x %g (reads wide %d, depth %d)\n", params.fix[0], draw_reads_wide, (int)((regs[M_DEPTH_TEST] & 1) && dsv));
 
+#ifdef SSBU_TEST_COST
+    cost_step("params");
+#endif
     /* per-draw parameters */
+    D3D11_MAPPED_SUBRESOURCE m;
+#ifdef PS5_PARAMS_RING
+    if (!params_ring(&params))
+#endif
+    {
     if (!params_buffer) {
         D3D11_BUFFER_DESC pd = {(sizeof(DrawParams) + 15) & ~15u, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
         ID3D11Device_CreateBuffer(dev, &pd, NULL, &params_buffer);
     }
-    D3D11_MAPPED_SUBRESOURCE m;
     if (!params_known || memcmp(&params_written, &params, sizeof params)) {
         params_known = 0;
-        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)params_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        if (SUCCEEDED(UPLOAD_MAP(params_buffer, D3D11_MAP_WRITE_DISCARD, &m, "params", sizeof params))) {
             memcpy(m.pData, &params, sizeof params);
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)params_buffer, 0);
             params_written = params;
@@ -6333,6 +7903,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         ID3D11DeviceContext_PSSetConstantBuffers(ctx, 0, 1, &params_buffer);
         ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
         cur.fixed_set = 1;
+    }
     }
     if (cur.vs != vs->obj) { ID3D11DeviceContext_VSSetShader(ctx, (ID3D11VertexShader *)vs->obj, NULL, 0); cur.vs = vs->obj; }
     void *ps_obj = ps ? ps->obj : NULL;
@@ -6406,7 +7977,7 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             gfx_stat_upload_bytes += bytes;
             last_ix.ok = 0;
         }
-        if (!again && SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)index_buffer, 0, how, 0, &m))) {
+        if (!again && SUCCEEDED(UPLOAD_MAP(index_buffer, how, &m, "index", index_cap))) {
             m.pData = (u8 *)m.pData + index_pos;
             index_pos += bytes;
             if (isrc) {   /* (kept, to compare the next draw's with) */
@@ -6438,6 +8009,9 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
             cur.ib_format = ifmt;
         }
     }
+#ifdef SSBU_TEST_COST
+    cost_step("submit");
+#endif
     /* Two-sided stencil whose back faces have their own reference or masks: D3D has one set for
      * both, so the front faces and the back faces are drawn apart, each with its own. (The UI
      * draws its masks unculled and relies on one face's write mask.) Which face is which differs
@@ -6455,6 +8029,26 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
     int swap_faces = force_swap >= 0 ? force_swap : (int)((regs[M_WINDOW_ORIGIN] >> 4) & 1);
     const Shader *first = !vs->drawn ? vs : ps && !ps->drawn ? ps : NULL;   /* (its first draw: timed) */
     u64 first_t0 = first ? rt_clock_ns() : 0;
+#if defined(SSBU_PS5) && !defined(PS5_NO_MERGE68)
+    if (run68_left > 1) {
+        u32 divided = 0, apart = 0, points = indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT];
+        for (u32 n = 0; n < 32; n++) divided |= (vs->info.inputs >> n & 1) && params.attr[n][2] > 1;
+        for (u32 i = 0; i < 8; i++) apart |= standin[i] != NULL;
+        run68_why = draw_logging || motion_active() || interp_probing || ps_override || gfx_debug() || cam_hunt_draw ? WHY68_DEBUG
+                  : divided ? WHY68_DIVISOR
+                  : split ? WHY68_STENCIL
+                  : vs->view65 ? WHY68_VIEWPORT
+                  : vs->info.stores || (ps && ps->info.stores) ? WHY68_STORES
+                  : apart ? WHY68_STANDIN
+                  : points == 3 && !bd.RenderTarget[0].BlendEnable && rts[0] ? WHY68_LAYER
+                  : WHY68_KINDS;
+        if (run68_why == WHY68_KINDS) run68_done = run68_left;
+    }
+#endif
+#ifdef PS5_FRAME_GEN
+    fg_draw_begin(minus_one, zmin, zmax, rts[0], zsf, cb[STAGE_VERTEX][3].address, cb[STAGE_VERTEX][3].size, dd.DepthEnable, bd.RenderTarget[0].BlendEnable, &vp);
+    cost_step("draw");
+#endif
     for (int pass = 0; pass < (split ? 2 : 1); pass++) {
         if (split) {
             int back_faces = pass == 1, back = back_faces != swap_faces;
@@ -6472,6 +8066,15 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         }
         u64 pipe_t0 = rt_clock_ns();
         gpu_times_before();
+#ifdef PS5_FRAME_GEN
+        TRACE_JOB(first);
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_MERGE68)
+        if (run68_done > 1 && indexed)
+            ID3D11DeviceContext_DrawIndexedInstanced(ctx, regs[M_DRAW_INDEX_COUNT], run68_done, index_first, (INT)regs[M_GLOBAL_BASE_VERTEX], 0);
+        else if (run68_done > 1) ID3D11DeviceContext_DrawInstanced(ctx, regs[M_VERTEX_ARRAY_COUNT], run68_done, regs[M_VERTEX_ARRAY_START], 0);
+        else
+#endif
         if (indexed) ID3D11DeviceContext_DrawIndexed(ctx, regs[M_DRAW_INDEX_COUNT], index_first, (INT)regs[M_GLOBAL_BASE_VERTEX]);
         else ID3D11DeviceContext_Draw(ctx, regs[M_VERTEX_ARRAY_COUNT], regs[M_VERTEX_ARRAY_START]);
         double pipe_ms = (double)(rt_clock_ns() - pipe_t0) / 1e6;
@@ -6481,6 +8084,10 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         if (on_dxvk() && prewarm_settling) pipeline_note(pipe_ms);
     }
     standins_back(rts, standin);
+#ifdef PS5_FRAME_GEN
+    for (u32 k = 0; k < run68_instances; k++)   /* (the layer counts the game's draws: each instance is one) */
+    fg_draw_end(rts, zsf, dd.DepthEnable, bd.RenderTarget[0].BlendEnable, indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT]);
+#endif
     if (first) {
         first_draw_done(rt_clock_ns() - first_t0, first);
         if (!vs->drawn) first_used(vs);
@@ -6488,7 +8095,17 @@ void d3d11_draw(const u32 *regs, const CbBinding cb[STAGES][18], int indexed) {
         vs->drawn = 1;
         if (ps) ps->drawn = 1;
     }
-    gfx_stat_drawn++;
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+    for (u32 i = 0; i < 8; i++)
+        if (rts[i] && bd.RenderTarget[i].RenderTargetWriteMask)
+            clear67_drawn(rts[i], bd.RenderTarget[i].BlendEnable, &vp, &cur.scissor, indexed ? regs[M_DRAW_INDEX_COUNT] : regs[M_VERTEX_ARRAY_COUNT], ps ? ps->name : "-");
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_VIEW65A)
+    view65_count(regs, vs, instance_counter, rt_w, rt_h);
+    count65.draws += run68_instances - 1;   /* (the game's draws; a program that writes the viewport index is never drawn as a run) */
+#endif
+    instance_counter += run68_instances - 1;
+    gfx_stat_drawn += run68_instances;
     leave();
 }
 
@@ -6674,6 +8291,9 @@ static void capture(ID3D11Texture2D *back, ID3D11Texture2D *window) {
         save_bmp(window, path);
     }
     if (getenv("SSBU_CAPTURE_SURFACES")) capture_surfaces(dir, count);
+#ifdef _WIN32
+    rt_nro_event("frame-capture", "", "", (u64)count);
+#endif
     count++;
 }
 
@@ -6791,6 +8411,7 @@ static ID3D11UnorderedAccessView *input_uav(u64 va, u32 size) {
     u32 cap = (size + 15) & ~15u;
     if (b) {
         if (watch_written(g, size, &b->seen)) {   /* written since: take it again */
+            WATCH51_COUNT(in, size);
             D3D11_BOX box = {0, 0, 0, size, 1, 1};
             ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)b->buf, 0, &box, P(void, g), 0, 0);
             gfx_stat_upload_bytes += size;
@@ -6887,6 +8508,9 @@ void d3d11_dispatch(const u32 *regs, const u32 *q) {
     kept_flush();
     if (draw_logging) save_sampled();
     forget_draw_state();   /* (binding outputs for compute drops their bindings as inputs) */
+#ifdef SSBU_TEST_COST
+    cost_step("compute_shader");
+#endif
     rings_start_draw();
     u64 region = (u64)regs[M_PROGRAM_REGION] << 32 | regs[M_PROGRAM_REGION + 1];
     u64 g = gpu_va_to_guest(region + q[8]);
@@ -6901,6 +8525,9 @@ void d3d11_dispatch(const u32 *regs, const u32 *q) {
     Shader *cs = get_shader_ex(g, SHADER_COMPUTE, 0, cb, local, shared);
     if (!cs) { gfx_skip_shader++; leave(); return; }
 
+#ifdef SSBU_TEST_COST
+    cost_step("constants");
+#endif
     /* constant buffers */
     ID3D11ShaderResourceView *srv[18] = {0};
     static u8 data[0x10000];
@@ -6921,6 +8548,9 @@ void d3d11_dispatch(const u32 *regs, const u32 *q) {
     }
     ID3D11DeviceContext_CSSetShaderResources(ctx, 0, 18, srv);
 
+#ifdef SSBU_TEST_COST
+    cost_step("storage");
+#endif
     /* storage buffers */
     DrawParams params;
     memset(&params, 0, sizeof params);
@@ -6978,12 +8608,15 @@ void d3d11_dispatch(const u32 *regs, const u32 *q) {
     ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx, 0, 16, uav, NULL);
     D3D11_MAPPED_SUBRESOURCE m;
     params_known = 0;   /* (the next draw writes its own) */
-    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)params_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+    if (SUCCEEDED(UPLOAD_MAP(params_buffer, D3D11_MAP_WRITE_DISCARD, &m, "params", sizeof params))) {
         memcpy(m.pData, &params, sizeof params);
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)params_buffer, 0);
     }
     ID3D11DeviceContext_CSSetConstantBuffers(ctx, 0, 1, &params_buffer);
     ID3D11DeviceContext_CSSetShader(ctx, (ID3D11ComputeShader *)cs->obj, NULL, 0);
+#ifdef SSBU_TEST_COST
+    cost_step("dispatch");
+#endif
     u64 first_t0 = cs->drawn ? 0 : rt_clock_ns();
     ID3D11DeviceContext_Dispatch(ctx, grid[0], grid[1], grid[2]);
     if (!cs->drawn) { first_draw_done(rt_clock_ns() - first_t0, cs); first_used(cs); cs->drawn = 1; }
@@ -6996,6 +8629,9 @@ void d3d11_dispatch(const u32 *regs, const u32 *q) {
                 grid[2], (u64)params.sb[0][0][1] << 32 | params.sb[0][0][0], params.sb[0][0][2], (u64)params.sb[0][1][1] << 32 | params.sb[0][1][0],
                 params.sb[0][1][2], (u64)params.sb[0][2][1] << 32 | params.sb[0][2][0], params.sb[0][2][2], cs->written_mask);
 
+#ifdef SSBU_TEST_COST
+    cost_step("readback");
+#endif
     /* while learning, what it wrote goes back to guest memory; the buffers written are noted */
     if (cs->info.stores && !learned) cs->learn_runs++;
     if (cs->info.stores && !learned)
@@ -7047,6 +8683,9 @@ static void clear_channels(Surface *s, const float color[4], u32 mask) {
     D3D11_VIEWPORT vp = {0, 0, (float)s->hw, (float)s->hh, 0, 1};
     ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
     D3D11_RECT all = {0, 0, 16384, 16384};
+#ifndef PS5_NO_BUG67A
+    if (clear67_only) all = *clear67_only;
+#endif
     ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &all);
     D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE};
     ID3D11DeviceContext_RSSetState(ctx, raster_state(&rd));
@@ -7104,6 +8743,139 @@ int d3d11_surface_pixels(u64 guest, u32 *width, u32 *height, u8 **pixels) {
     return 1;
 }
 
+#ifndef PS5_NO_BUG67A
+/* BUG67A: a part of a depth buffer cleared (what: 1 depth, 2 stencil), with no pixel shader: the depth comes from the
+ * viewport's range, the stencil from the reference. (Under the lock.) */
+static int clear67_depth(const u32 *regs, Surface *s, u32 what) {
+    D3D11_RECT r;
+    int part = clear67_rect(regs, s, &r);
+#ifndef PS5_NO_BUG69B
+    int masked69 = (what & 2) && (regs[0x43E] & 1) && (regs[M_STENCIL_MASK] & 0xFF) != 0xFF;   /* BUG69B: all of it, not every bit */
+#else
+    int masked69 = 0;
+#endif
+    if ((!part && !masked69) || !s->dsv) return 0;
+    if (part == 2) return 1;
+    forget_draw_state();
+    float z = f32_of(regs[0x364]);
+    z = z >= 0 ? z <= 1 ? z : 1 : 0;   /* (not a number: 0) */
+    ID3D11ShaderResourceView *none[96] = {0};
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 96, none);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, s->dsv);
+    D3D11_VIEWPORT vp = {0, 0, (float)s->hw, (float)s->hh, z, z};
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &r);
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE};
+    ID3D11DeviceContext_RSSetState(ctx, raster_state(&rd));
+    D3D11_DEPTH_STENCIL_DESC dd;
+    memset(&dd, 0, sizeof dd);
+    dd.DepthEnable = (what & 1) != 0;
+    dd.DepthWriteMask = what & 1 ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
+    dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dd.StencilEnable = (what & 2) != 0;
+    dd.StencilReadMask = 0xFF;
+    dd.StencilWriteMask = regs[0x43E] & 1 ? (UINT8)regs[M_STENCIL_MASK] : 0xFF;
+    dd.FrontFace = (D3D11_DEPTH_STENCILOP_DESC){D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS};
+    dd.BackFace = dd.FrontFace;
+    ID3D11DeviceContext_OMSetDepthStencilState(ctx, depth_state(&dd), regs[0x368] & 0xFF);
+    ID3D11DeviceContext_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
+    ID3D11DeviceContext_VSSetShader(ctx, blit_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext_Draw(ctx, 3, 0);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+    return 1;
+}
+#endif
+
+#ifndef PS5_NO_BUG55B
+/* BUG55B: the 2D engine copies a depth buffer (its bytes, through a colour format): drawn into a depth buffer at the
+ * destination, sampled at the same points as a colour copy. (Under the lock; draw state already forgotten.) */
+static const char DEPTH55_HLSL[] =
+    "Texture2D<float> t : register(t0); SamplerState s : register(s0);\n"
+    "struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "cbuffer R : register(b1) { float4 src0_step; float4 dst0_inv; };\n"
+    "float psdepth(V i) : SV_Depth { return t.SampleLevel(s, (src0_step.xy + (i.pos.xy - dst0_inv.xy) * src0_step.zw) * dst0_inv.zw, 0); }\n";
+
+static int blit55_depth(const u32 *regs, u64 src_g, u64 dst_g) {
+    static ID3D11PixelShader *ps;
+    static ID3D11Buffer *cb;
+    static ID3D11SamplerState *point;
+    static int tried;
+    static u64 done;
+    static u32 told;
+    Surface *src = NULL;
+    if (!src_g || !dst_g || src_g == dst_g) return 0;
+    for (u32 i = 0; i < nsurfaces; i++) {
+        Surface *s = &surfaces[i];
+        if (s->tex && s->depth && s->srv && s->guest == src_g && s->width == regs[0x92] && s->height == regs[0x93] && (!src || s->used > src->used)) src = s;
+    }
+    if (!src) {
+        if (told++ < 8) fprintf(stderr, "[bug55b] still dropped: %#llx is no target here at all\n", (unsigned long long)src_g);
+        return 0;
+    }
+    if (!tried) {
+        tried = 1;
+        ps = try_pixel_shader(DEPTH55_HLSL, "psdepth");
+        D3D11_BUFFER_DESC bd = {32, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        ID3D11Device_CreateBuffer(dev, &bd, NULL, &cb);
+        D3D11_SAMPLER_DESC sd = {D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
+                                 D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0}, 0, D3D11_FLOAT32_MAX};
+        ID3D11Device_CreateSamplerState(dev, &sd, &point);
+    }
+    if (!ps || !cb || !point) return 0;
+    u64 src_used = src->used;
+    u32 src_w = src->width, src_h = src->height;
+    ID3D11ShaderResourceView *in = src->srv;
+    Surface *dst = surface(dst_g, regs[0x86], regs[0x87], src->format, 1);
+    /* (making room for it can give up another surface: never the source, unless it was the oldest of 2048) */
+    if (!dst || !dst->dsv || dst == src || src->used != src_used || src->srv != in) return 0;
+    double du = regs[0x231] + regs[0x230] / 4294967296.0, dv = regs[0x233] + regs[0x232] / 4294967296.0;
+    double sx = regs[0x235] + regs[0x234] / 4294967296.0, sy = (i32)regs[0x237] + regs[0x236] / 4294967296.0;
+    u32 dx = regs[0x22C], dy = regs[0x22D], dw = regs[0x22E], dh = regs[0x22F];
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return 0;
+    float r[8] = {(float)sx, (float)sy, (float)(du / dst->sx), (float)(dv / dst->sy), (float)dx * dst->sx, (float)dy * dst->sy,
+                  1.0f / (float)src_w, 1.0f / (float)src_h};
+    memcpy(m.pData, r, sizeof r);
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)cb, 0);
+    ID3D11ShaderResourceView *none[96] = {0};
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 96, none);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, dst->dsv);
+    D3D11_VIEWPORT vp = {(float)dx * dst->sx, (float)dy * dst->sy, (float)dw * dst->sx, (float)dh * dst->sy, 0, 1};
+    ID3D11DeviceContext_RSSetViewports(ctx, 1, &vp);
+    D3D11_RECT all = {0, 0, 16384, 16384};
+    ID3D11DeviceContext_RSSetScissorRects(ctx, 1, &all);
+    ID3D11DeviceContext_PSSetConstantBuffers(ctx, 1, 1, &cb);
+    ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
+    ID3D11DeviceContext_VSSetShader(ctx, blit_vs, NULL, 0);
+    ID3D11DeviceContext_PSSetShader(ctx, ps, NULL, 0);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &in);
+    ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &point);
+    D3D11_RASTERIZER_DESC rd;
+    memset(&rd, 0, sizeof rd);
+    rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+    ID3D11DeviceContext_RSSetState(ctx, raster_state(&rd));
+    D3D11_DEPTH_STENCIL_DESC dd;
+    memset(&dd, 0, sizeof dd);
+    dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    dd.FrontFace = (D3D11_DEPTH_STENCILOP_DESC){D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS};
+    dd.BackFace = dd.FrontFace;
+    ID3D11DeviceContext_OMSetDepthStencilState(ctx, depth_state(&dd), 0);
+    ID3D11DeviceContext_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFF);
+    ID3D11DeviceContext_Draw(ctx, 3, 0);
+    ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, none);
+    ID3D11DeviceContext_OMSetRenderTargets(ctx, 0, NULL, NULL);
+    if (!done++ || done % 600 == 0)
+        fprintf(stderr, "[bug55b] frame=%llu depth buffer copied: %#llx %ux%u fmt %#x -> %#llx %ux%u, rect %u,%u %ux%u, step %g,%g (%llu so far)\n",
+                (unsigned long long)gfx_stat_presented, (unsigned long long)src_g, src_w, src_h, dst->format, (unsigned long long)dst_g, dst->width,
+                dst->height, dx, dy, dw, dh, du, dv, (unsigned long long)done);
+    return 1;
+}
+#endif
+
 void d3d11_blit2d(const u32 *regs) {
     if (!enter()) return;
     if (draw_logging) save_sampled();
@@ -7119,7 +8891,13 @@ void d3d11_blit2d(const u32 *regs) {
         fprintf(stderr, "[draw] 2D blit %#llx (%ux%u fmt %#x, %s) -> %#llx (%ux%u fmt %#x): dst rect %u,%u %ux%u\n", src_g, regs[0x92],
                 regs[0x93], regs[0x8C], src ? "on the host" : "in memory", dst_g, regs[0x86], regs[0x87], regs[0x80], regs[0x22C],
                 regs[0x22D], regs[0x22E], regs[0x22F]);
+#ifndef PS5_NO_BUG55B
+    if (!src && blit55_depth(regs, src_g, dst_g)) { leave(); return; }
+#endif
     if (!src || !dst) { leave(); return; }   /* sources only in guest memory: not yet */
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+    clear67_fresh(dst);
+#endif
     double du = regs[0x231] + regs[0x230] / 4294967296.0, dv = regs[0x233] + regs[0x232] / 4294967296.0;
     double sx = regs[0x235] + regs[0x234] / 4294967296.0, sy = (i32)regs[0x237] + regs[0x236] / 4294967296.0;
     u32 dx = regs[0x22C], dy = regs[0x22D], dw = regs[0x22E], dh = regs[0x22F];
@@ -7177,6 +8955,10 @@ void d3d11_blit2d(const u32 *regs) {
 static ID3D11Query *frame_events[FRAME_EVENTS];
 static int frame_event_live[FRAME_EVENTS];
 static u32 frame_event_cur;
+#ifdef SSBU_TRACE_FRAME
+extern int rt_match_trace_active(void);
+static u64 trace_query_frame[FRAME_EVENTS];
+#endif
 static u64 gfx_stat_inflight, gfx_stat_inflight_frames, gfx_stat_present_ticks;
 
 static void gpu_timer_frame(void) {
@@ -7191,9 +8973,15 @@ static void gpu_timer_frame(void) {
     for (u32 i = 0; i < FRAME_EVENTS; i++) {
         if (!frame_event_live[i]) continue;
         BOOL done = FALSE;
-        if (ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)frame_events[i], &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && done)
+        if (ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)frame_events[i], &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && done) {
             frame_event_live[i] = 0;
-        else
+#ifdef SSBU_TRACE_FRAME
+            if (trace_query_frame[i]) {
+                rt_nro_event("gpu-frame-complete", "", "", trace_query_frame[i]);
+                trace_query_frame[i] = 0;
+            }
+#endif
+        } else
             behind++;
     }
     gfx_stat_inflight += behind;
@@ -7201,6 +8989,12 @@ static void gpu_timer_frame(void) {
     if (!frame_event_live[frame_event_cur]) {
         ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)frame_events[frame_event_cur]);
         frame_event_live[frame_event_cur] = 1;
+#ifdef SSBU_TRACE_FRAME
+        if (rt_match_trace_active()) {
+            trace_query_frame[frame_event_cur] = gfx_stat_presented;
+            rt_nro_event("gpu-frame-query", "", "", gfx_stat_presented);
+        }
+#endif
     }
     frame_event_cur = (frame_event_cur + 1) % FRAME_EVENTS;
 }
@@ -7308,16 +9102,51 @@ static u64 last_present_guest;   /* (gfx_present_again) */
 static volatile LONG presented_once;
 void d3d11_present(u64 guest, u32 width, u32 height) {
     (void)width; (void)height;
+#ifdef SSBU_TEST_COST
+    const u64 cost_request=rt_now_ns();
+    static u64 cost_prev_busy, cost_prev_waits;
+#endif
     if (!enter()) return;
     { void gpu_lat_shown_note(u64 g); gpu_lat_shown_note(guest); }   /* (SSBU_LAT_TRACE: the picture's logic frame, gpu.c) */
     last_present_guest = guest;
     presented_once = 1;
+#ifdef SSBU_TEST_COST
+    const u64 cost_entry=rt_now_ns();
+    const UploadTimings uploads_cost=upload_times;
+    upload_times=(UploadTimings){0};
+    const u64 cost_hold=cost_longest_ns;
+    const char *cost_owner=cost_longest_by;
+    const char *cost_section=peak_name;
+    const u64 cost_part=peak_section;
+    peak_section=0; peak_name="none";
+    cost_longest_ns=0;
+    cost_longest_by="none";
+    const u64 cost_inflight=gfx_stat_inflight;
+#endif
     watchdog_present();
+#ifndef SSBU_PS5
     hitch_present();
+#endif
     if (draw_logging) save_sampled();
     forget_draw_state();
     gfx_stat_presented++;
+#ifdef PS5_FIX51
+    if (gfx_stat_presented % 300 == 0) watch51_report();
+#endif
+#ifdef TEXREPL46
+    if (gfx_stat_presented % 300 == 0) texrepl46_report();
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_VIEW65A)
+    if (gfx_stat_presented % 300 == 0) view65_report();
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG67S) && !defined(PS5_NO_BUG67A)
+    if (gfx_stat_presented % 1800 == 0) clear67_report();
+#endif
+#if defined(SSBU_PS5) && !defined(PS5_NO_BUG55S)
+    if (gfx_stat_presented % 1800 == 0) state55_report();
+#endif
     release_graves();
+    P52A(if (gfx_stat_presented % 300 == 0) perf52a_report();)
     /* A new picture shape: the 16:9-shaped targets made again at its width. A new render scale (menu, window
      * size, shape; never inside an online fight, where a hitch is both players'): every target made again. */
     int new_shape = display_aspect_take();
@@ -7338,6 +9167,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     }
     note_writes();
     evict_shaders();
+#ifdef SSBU_TEST_COST
+    const u64 cost_sync=rt_now_ns();
+#endif
     debug_messages();
     static int logged, frames_logged, frames_to_log;
     static const char *after_compute = (const char *)1;
@@ -7394,6 +9226,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     Surface *src = NULL;
     for (u32 i = 0; i < nsurfaces; i++)
         if (surfaces[i].tex && !surfaces[i].depth && surfaces[i].guest == guest) src = &surfaces[i];
+#ifdef PS5_FRAME_GEN
+    lm_present();
+#endif
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(ctx, NULL);
     ID3D11DeviceContext_VSSetShader(ctx, blit_vs, NULL, 0);
@@ -7403,6 +9238,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     ID3D11DeviceContext_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFF);
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11ShaderResourceView *none = NULL;
+#ifdef PS5_FRAME_GEN
+    int buffered = fg_present_begin(guest, src, back_desc.Width, back_desc.Height);
+#endif
     if (src) {   /* the game's picture at its own size (render scale included): pixel for pixel */
         if (src->hw != final_w || src->hh != final_h) make_final(src->hw, src->hh);
         D3D11_VIEWPORT vp = {0, 0, (float)final_w, (float)final_h, 0, 1};
@@ -7417,6 +9255,11 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         static const float grey[4] = {0.1f, 0.1f, 0.12f, 1};
         ID3D11DeviceContext_ClearRenderTargetView(ctx, final_rtv, grey);
     }
+#ifdef PS5_FRAME_GEN
+    ID3D11ShaderResourceView *window_srv = buffered ? lag_view : final_srv;   /* (the delay buffer: the picture before) */
+#else
+    ID3D11ShaderResourceView *window_srv = final_srv;
+#endif
     /* then into the window: 16:9, centred, black around it */
     static const float black[4] = {0, 0, 0, 1};
     unsigned fit_x, fit_y, fit_w, fit_h;
@@ -7434,6 +9277,12 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)back, &rd, &rtv_srgb);
     }
     D3D11_MAPPED_SUBRESOURCE dm;
+#ifdef SSBU_TEST_COST
+    if (gfx_stat_presented == 60 || gfx_stat_presented % 1800 == 0)
+        fprintf(stderr,"[present-path] source=%ux%u final=%ux%u target=%ux%u format=%d srgb_view=%d\n",
+            src?src->hw:0,src?src->hh:0,final_w,final_h,fit_w,fit_h,(int)back_desc.Format,rtv_srgb!=NULL);
+#endif
+    int fsr_submitted = 0;
     if (rtv_srgb && SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)down_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &dm))) {
         float rx = (float)final_w / (float)fit_w, ry = (float)final_h / (float)fit_h;
         float k[8] = {(float)final_w, (float)final_h, 1.0f / (float)final_w, 1.0f / (float)final_h,
@@ -7449,16 +9298,53 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &none);
         ID3D11DeviceContext_PSSetShader(ctx, blit_ps, NULL, 0);
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+    } else if ((final_w < fit_w || final_h < fit_h) && fsr_selected() && fsr_cb && make_upscale(fit_w, fit_h) &&
+               SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)fsr_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &dm))) {
+        /* smaller than its place, FSR 1: upscaled to the place's size (EASU), then sharpened into the window (RCAS) */
+        float sx = (float)final_w / (float)fit_w, sy = (float)final_h / (float)fit_h;
+        struct { float easu0[4]; int easu_max[4]; float rcas0[4]; int rcas_max[4]; } k = {
+            {sx, sy, 0.5f * sx - 0.5f, 0.5f * sy - 0.5f}, {(int)final_w - 1, (int)final_h - 1, 0, 0},
+            {exp2f(-display_fsr_sharpness()), 0, 0, 0}, {(int)fit_w - 1, (int)fit_h - 1, (int)fit_x, (int)fit_y}};
+        memcpy(dm.pData, &k, sizeof k);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)fsr_cb, 0);
+        D3D11_VIEWPORT uvp = {0, 0, (float)fit_w, (float)fit_h, 0, 1};
+        ID3D11DeviceContext_PSSetConstantBuffers(ctx, 4, 1, &fsr_cb);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &upscale_rtv, NULL);
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &uvp);
+        ID3D11DeviceContext_PSSetShader(ctx, easu_ps, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &window_srv);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &none);
+        ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+        ID3D11DeviceContext_RSSetViewports(ctx, 1, &wvp);
+        ID3D11DeviceContext_PSSetShader(ctx, rcas_ps, NULL, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &upscale_srv);
+        ID3D11DeviceContext_Draw(ctx, 3, 0);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &none);
+        ID3D11DeviceContext_PSSetShader(ctx, blit_ps, NULL, 0);
+        fsr_submitted = 1;
     } else {   /* as big as its place or smaller: drawn bilinear */
         ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL);
         ID3D11DeviceContext_RSSetViewports(ctx, 1, &wvp);
-        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &final_srv);
+        ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &window_srv);
         ID3D11DeviceContext_Draw(ctx, 3, 0);
         ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 1, &none);
     }
     if (rtv_srgb) ID3D11RenderTargetView_Release(rtv_srgb);
+#ifdef SSBU_TEST_FSR_SPATIAL
+    static int last_fsr = -1;
+    if (fsr_submitted != last_fsr || gfx_stat_presented % 1800 == 0)
+        fprintf(stderr, "[spatial] %ux%u -> %ux%u %s\n", final_w,final_h,fit_w,fit_h,fsr_submitted?"EASU+RCAS":"fallback");
+    last_fsr = fsr_submitted;
+#endif
+#ifdef PS5_FRAME_GEN
+    fg_present_end(buffered, cost_request, cost_entry);
+#endif
     capture(final_tex, back);   /* (before the overlay) */
     present_hash(final_tex);
+#ifdef SSBU_TEST_COST
+    const u64 cost_passes=rt_now_ns();
+#endif
 
     /* debug keys and the overlay */
     LONG keys = (LONG)gfx_take_hotkeys();
@@ -7471,6 +9357,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
     if (keys & 2) { details = !details; overlay = 1; }
     int menu_shot = menu_frame(&overlay, (keys & 4) != 0) & MENU_SHOT;   /* the settings menu (gpu_menu.c) */
     if (menu_shot) keys &= ~4;
+#ifdef SSBU_TEST_COST
+    const u64 cost_menu=rt_now_ns();
+#endif
     int latency = display_take_latency();   /* (changed in the menu) */
     if (latency) {
         IDXGIDevice1 *dxgi1;
@@ -7569,14 +9458,28 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
                  (gfx_stat_skipped - last_skipped) / secs, gfx_stat_shaders, (long)compiles_pending, (long)prewarm_ready, (long)prewarm_total, ntextures, nsurfaces, nresidents,
                  (gfx_stat_watch_us - last_watch) / 1000.0 / secs, depth_sampling != 0 ? "on" : "off",
                  profile_running() ? "  (profiling...)" : "");
+#ifdef SSBU_TEST_1440
+        static u64 last_shader_skips;
+        if (gfx_skip_shader != last_shader_skips || compiles_pending) {
+            fprintf(stderr, "[shader-timing] skipped=%llu total=%llu pending=%ld ready=%ld\n",
+                (unsigned long long)(gfx_skip_shader-last_shader_skips), (unsigned long long)gfx_skip_shader,
+                (long)compiles_pending,(long)prewarm_ready);
+            last_shader_skips=gfx_skip_shader;
+        }
+#endif
         char net[512];
         net_status(net, sizeof net);
+#ifdef __ORBIS__   /* (no keyboard: the pad's L3+R3, runtime/ps4/pad.c) */
+        snprintf(hint, sizeof hint, "L3+R3 settings%s%s%s%s", depth_sampling == 0 ? "  depth sampling OFF" : "",
+#else
         snprintf(hint, sizeof hint, "F2 details  Esc settings%s%s%s%s", depth_sampling == 0 ? "  depth sampling OFF" : "",
+#endif
                  profile_running() ? "  profiling..." : "", net[0] ? "\n" : "", net);
         if (net[0]) { size_t l = strlen(detail); snprintf(detail + l, sizeof detail - l, "\n%s", net); }
         if (render_scale != 1.0f) {
             size_t l = strlen(detail);
-            snprintf(detail + l, sizeof detail - l, "\nrender scale %.3g: picture %ux%u", render_scale, final_w, final_h);
+            snprintf(detail + l, sizeof detail - l, "\nrender scale %.3g: picture %ux%u%s", render_scale, final_w, final_h,
+                     (final_w < fit_w || final_h < fit_h) ? (fsr_submitted ? ", FSR 1" : ", bilinear") : "");
         }
         char pads[256];
         pad_describe(pads, sizeof pads);
@@ -7596,6 +9499,14 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
                     nk, gfx_stat_kept_made, gfx_stat_kept_applied, gfx_stat_kept_reloaded, gfx_stat_kept_mismatches);
             fprintf(stderr, "[stats] memory taken away: %llu unmaps heard, %llu resident regions, kept buffers and compute inputs dropped\n",
                     gfx_stat_unmapped, gfx_stat_unmap_dropped);
+#ifdef __ORBIS__
+            {   /* (what fills over a long session: v00.25 ran out of host heap after 8-40 minutes) */
+                char heap[256] = "host heap: not known";
+                if (ps4_heap_summary) ps4_heap_summary(heap, sizeof heap);
+                fprintf(stderr, "[stats] memory: %s; guest memory mapped %llu MiB, %llu maps failed\n", heap,
+                        rt_ps4_mapped_bytes() >> 20, rt_ps4_failed_maps());
+            }
+#endif
             static u64 last_compared, compared_frames0;
             fprintf(stderr, "[stats] state objects: %u rasterizer, %u depth/stencil, %u blend, %u samplers; reuse checks compared %.2f MB/frame\n",
                     raster_state_count, depth_state_count, blend_state_count, nsamplers,
@@ -7609,11 +9520,16 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
         last_busy = gfx_stat_busy_ns; last_upload = gfx_stat_upload_bytes; last_waits = gfx_stat_gpu_waits; last_composed = gfx_stat_composed; last_reused = gfx_stat_reused;
         last_inflight = gfx_stat_inflight; last_inflight_frames = gfx_stat_inflight_frames; last_present_ticks = gfx_stat_present_ticks;
     }
+#ifdef SSBU_TEST_COST
+    const u64 cost_detail=rt_now_ns();
+#endif
+#ifndef __ORBIS__   /* (the consoles' prewarm is the used list only, behind the game: no bar, and the input is not held) */
     char prep[160];
     float prep_progress = -1;
     pad_input_gate_set(on_dxvk() && prewarm_busy());
     if (on_dxvk() && prewarm_status(prep, sizeof prep, &prep_progress)) overlay_message(prep, prep_progress);
     else overlay_message(NULL, -1);
+#endif
     overlay_present(dev, ctx, rtv, fit_x, fit_y, fit_w, fit_h, overlay, details ? detail : hint);
     if (menu_shot) {   /* F3 with the settings menu open: the window as it is, menu and all */
         CreateDirectoryA("screenshots", NULL);
@@ -7628,6 +9544,9 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
 
     ID3D11RenderTargetView_Release(rtv);
     ID3D11Texture2D_Release(back);
+#ifdef SSBU_TEST_COST
+    const u64 cost_overlay=rt_now_ns();
+#endif
     gpu_timer_frame();
     gpu_times_frame();
     frame_ts_before_present();
@@ -7640,18 +9559,124 @@ void d3d11_present(u64 guest, u32 width, u32 height) {
          * its settle needs the title screen's frames; prewarm_status, prewarm_busy) */
         if (!on_dxvk()) prewarm_gate();
     }
+#ifdef SCENE_WARM
+    scene_present();
+#endif
     display_before_present();   /* (gpu_display.c: the loading animation stops) */
     /* (`display` pacing cannot wait for this monitor's refreshes - the panel is another card's - or its rate is no
      * multiple of 60: sync interval 1 makes the present itself wait for the vblank; ALLOW_TEARING is only asked for with 0) */
     UINT sync = display_present_sync() && !(display_present_flags() & 0x200u) ? 1 : 0;
+#ifdef SSBU_TRACE_FRAME
+    int trace_present = rt_match_trace_active();
+    if (trace_present) rt_nro_event("present-enter", "", "", gfx_stat_presented);
+#endif
+#ifdef SSBU_TEST_COST
+    const u64 cost_submit=rt_now_ns();
+#endif
     hr = IDXGISwapChain1_Present(swapchain, sync, display_present_flags());   /* (blocks while the GPU is frames behind) */
+    HRESULT present_result = hr;
+#ifdef PS5_FRAME_GEN
+    lm_return(present_result);
+#endif
 #ifdef _WIN32
     if (SUCCEEDED(hr)) display_show_window();
+#endif
+#ifdef SSBU_TRACE_FRAME
+    if (trace_present) rt_nro_event("present-return", "", "", (gfx_stat_presented << 32) | (u32)present_result);
+#endif
+#ifdef SSBU_PS5
+    profile_present_result((int)present_result);
+#ifdef SSBU_TEST_PACING
+    /* Non-overlapping windows between successful Present returns. Each
+     * boundary frame ends one window and starts the next. Count long gaps
+     * in full, including those spanning more than one window. */
+    {
+        static u64 start_ns, prev_ns, peak_ns, base_skips, base_waits;
+        static unsigned count, over25, over33, errors, other;
+        if (present_result < 0) errors++;
+        else if (present_result != 0) other++;
+        else {
+            u64 stamp=rt_now_ns();
+            if (!start_ns) {
+                start_ns=stamp;
+                base_skips=gfx_skip_shader;
+                base_waits=gfx_stat_gpu_waits;
+            } else {
+                u64 delta=stamp-prev_ns;
+#ifndef PS5_NO_STALL_PROBE   /* what a late frame uploaded and made */
+                static u64 uploads[4],tex,unpacked,shaders,watch;
+                if(delta>25000000ull)
+                    fprintf(stderr,"[stall] frame=%llu constants=%llu vertex=%llu storage=%llu texture_bytes=%llu textures=%llu unpacked=%llu shaders=%llu watch_us=%llu\n",
+                     (unsigned long long)gfx_stat_presented,(unsigned long long)(gfx_stat_upload_kind[0]-uploads[0]),
+                     (unsigned long long)(gfx_stat_upload_kind[1]-uploads[1]),(unsigned long long)(gfx_stat_upload_kind[2]-uploads[2]),
+                     (unsigned long long)(gfx_stat_upload_kind[3]-uploads[3]),(unsigned long long)(gfx_stat_textures-tex),
+                     (unsigned long long)(gfx_stat_unpacked-unpacked),(unsigned long long)(gfx_stat_shaders-shaders),(unsigned long long)(gfx_stat_watch_us-watch));
+                memcpy(uploads,gfx_stat_upload_kind,sizeof uploads);tex=gfx_stat_textures;
+                unpacked=gfx_stat_unpacked;shaders=gfx_stat_shaders;watch=gfx_stat_watch_us;
+#endif
+#ifdef SSBU_TEST_COST
+                if (delta>25000000ull && cost_entry>=prev_ns && cost_submit>=cost_entry && stamp>=cost_submit) {
+                    fprintf(stderr,"[slow-frame] frame=%llu gap_us=%llu before_us=%llu setup_us=%llu present_us=%llu inflight=%llu lock_us=%llu busy_us=%llu sync_us=%llu passes_us=%llu overlay_us=%llu timers_us=%llu waits=%llu resident=%u hold_us=%llu owner=%s stage=%s stage_us=%llu map_kind=%s map_mode=%u map_bytes=%u map_us=%llu map_total=%llu maps=%u discards=%u discarded=%llu reuse=%llu fallback=%llu menu_us=%llu detail_us=%llu hud_us=%llu pending=%ld\n",
+                        (unsigned long long)gfx_stat_presented,(unsigned long long)(delta/1000),
+                        (unsigned long long)((cost_entry-prev_ns)/1000),(unsigned long long)((cost_submit-cost_entry)/1000),
+                        (unsigned long long)((stamp-cost_submit)/1000),(unsigned long long)(gfx_stat_inflight-cost_inflight),
+                        (unsigned long long)((cost_entry-cost_request)/1000),
+                        (unsigned long long)((gfx_stat_busy_ns-cost_prev_busy)/1000),
+                        (unsigned long long)((cost_sync-cost_entry)/1000),
+                        (unsigned long long)((cost_passes-cost_sync)/1000),
+                        (unsigned long long)((cost_overlay-cost_passes)/1000),
+                        (unsigned long long)((cost_submit-cost_overlay)/1000),
+                        (unsigned long long)(gfx_stat_gpu_waits-cost_prev_waits),nresidents,
+                        (unsigned long long)(cost_hold/1000),cost_owner,cost_section,(unsigned long long)(cost_part/1000),
+                        uploads_cost.kind?uploads_cost.kind:"none",uploads_cost.mode,uploads_cost.peak_bytes,
+                        (unsigned long long)(uploads_cost.max_ns/1000),(unsigned long long)(uploads_cost.total_ns/1000),
+                        uploads_cost.maps,uploads_cost.wraps,(unsigned long long)uploads_cost.discarded,
+                        (unsigned long long)bank_reuse,(unsigned long long)bank_discard,
+                        (unsigned long long)((cost_menu-cost_passes)/1000),
+                        (unsigned long long)((cost_detail-cost_menu)/1000),
+                        (unsigned long long)((cost_overlay-cost_detail)/1000),
+                        (long)compiles_pending);
+                }
+#endif
+#ifdef PS5_FRAME_GEN
+                TRACE_FRAME(lm.frame, rt_clock_ns(), delta);
+#endif
+#ifdef PS5_PARAMS_RING
+                if (gfx_stat_presented % 600 == 0) report36((unsigned)gfx_stat_presented);
+#endif
+                if (delta>peak_ns) peak_ns=delta;
+                count++;
+                over25+=delta>25000000ull;
+                over33+=delta>33333333ull;
+                if (stamp-start_ns>=2000000000ull) {
+                    fprintf(stderr,"[pacing] n=%u ns=%llu peak_us=%llu over25=%u over33=%u skips=%llu waits=%llu pending=%ld errors=%u other=%u\n",
+                        count,(unsigned long long)(stamp-start_ns),(unsigned long long)(peak_ns/1000),
+                        over25,over33,(unsigned long long)(gfx_skip_shader-base_skips),
+                        (unsigned long long)(gfx_stat_gpu_waits-base_waits),(long)compiles_pending,errors,other);
+                    start_ns=stamp;
+                    base_skips=gfx_skip_shader;
+                    base_waits=gfx_stat_gpu_waits;
+                    peak_ns=count=over25=over33=errors=other=0;
+                }
+            }
+            prev_ns=stamp;
+        }
+    }
+#endif
+#else
+    (void)present_result;
 #endif
     QueryPerformanceCounter(&p1);
     gfx_stat_present_ticks += (u64)(p1.QuadPart - p0.QuadPart);
     frame_ts_after_present();
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) check_device(hr, "showing a frame");
+#ifdef SSBU_TEST_COST
+    /* Estimate busy total at this leave while still holding the lock. */
+    cost_prev_busy=gfx_stat_busy_ns+(enter_depth==1 ? rt_clock_ns()-enter_t0 : 0);
+    cost_prev_waits=gfx_stat_gpu_waits;
+    /* Omit this present itself from the next interval's longest owner. */
+    cost_held_by=NULL;
+#endif
     leave();
 }
 

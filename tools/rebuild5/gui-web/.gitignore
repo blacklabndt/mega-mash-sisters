@@ -1,0 +1,4 @@
+# dist is kept: the window shows it, and whoever starts the window needs no Node
+node_modules
+*.local
+*.log

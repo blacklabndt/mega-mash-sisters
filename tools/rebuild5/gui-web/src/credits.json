@@ -1,0 +1,367 @@
+{
+  "parts": [
+    {
+      "where": "bundle",
+      "name": "The rebuild tool and this window",
+      "version": "",
+      "licence": "GPL-3.0-or-later",
+      "use": "The build stages and the pages that start them"
+    },
+    {
+      "where": "bundle",
+      "name": "OpenSmash, with the changes for the PS5",
+      "version": "",
+      "licence": "GPL-3.0-or-later",
+      "use": "Turns the game's code into C, and gives that code a system to run on"
+    },
+    {
+      "name": "Mega Mash Sisters banner",
+      "version": "",
+      "licence": "Original artwork; all rights stay with its maker",
+      "use": "The picture at the top of the window (banner.jpg among the pages)",
+      "where": "app"
+    },
+    {
+      "name": "Python",
+      "version": "3.14.7",
+      "licence": "PSF-2.0; the parts inside (OpenSSL, Tcl/Tk, libffi, expat, zlib, bzip2, Microsoft runtime) as the texts here say",
+      "use": "Runs the app and the rebuild tool",
+      "where": "bundle"
+    },
+    {
+      "name": "pywebview",
+      "version": "6.2.1",
+      "licence": "BSD-3-Clause",
+      "use": "The app's own window",
+      "where": "bundle"
+    },
+    {
+      "name": "pythonnet",
+      "version": "3.2.1",
+      "licence": "MIT",
+      "use": "Connects the window with Windows",
+      "where": "bundle"
+    },
+    {
+      "name": "clr_loader",
+      "version": "0.3.1",
+      "licence": "MIT",
+      "use": "Connects the window with Windows",
+      "where": "bundle"
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "licence": "MIT-0",
+      "use": "Connects the window with Windows",
+      "where": "bundle"
+    },
+    {
+      "name": "pycparser",
+      "version": "3.12",
+      "licence": "BSD-3-Clause",
+      "use": "Used by cffi",
+      "where": "bundle"
+    },
+    {
+      "name": "bottle",
+      "version": "0.13.5",
+      "licence": "MIT",
+      "use": "Used by pywebview",
+      "where": "bundle"
+    },
+    {
+      "name": "proxy_tools",
+      "version": "0.1.0",
+      "licence": "MIT",
+      "use": "Used by pywebview",
+      "where": "bundle"
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "licence": "PSF-2.0",
+      "use": "Used by pywebview",
+      "where": "bundle"
+    },
+    {
+      "name": "pillow",
+      "version": "13.0.0",
+      "licence": "MIT-CMU; the libraries inside as its LICENSE says",
+      "use": "Draws the letters of the overlay font",
+      "where": "bundle"
+    },
+    {
+      "name": "capstone",
+      "version": "5.0.9",
+      "licence": "BSD-3-Clause",
+      "use": "Reads the game's machine code",
+      "where": "bundle"
+    },
+    {
+      "name": "pycryptodomex",
+      "version": "3.24.2",
+      "licence": "BSD-2-Clause and public domain",
+      "use": "Reads the game files with your own keys",
+      "where": "bundle"
+    },
+    {
+      "name": "PowerShell",
+      "version": "7",
+      "licence": "MIT; the parts inside as its ThirdPartyNotices.txt says",
+      "use": "Runs the .ps1 build scripts",
+      "where": "bundle"
+    },
+    {
+      "name": "LLVM and Clang",
+      "version": "18.1.8",
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "use": "Compiles and links everything for the PS5",
+      "where": "bundle"
+    },
+    {
+      "name": "PS5 payload SDK",
+      "version": "55a2de04e3364f0a6c8d6c337dc95436cf091ef0, on ps5-payload-dev/sdk v0.42",
+      "licence": "GPL-3.0-or-later; libc++ inside: Apache-2.0 WITH LLVM-exception",
+      "use": "Headers and link libraries of the PS5",
+      "where": "bundle"
+    },
+    {
+      "name": "PS5_Vulkan",
+      "version": "7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc",
+      "licence": "GPL-3.0-or-later",
+      "use": "Turns the linked program into a PS5 title (ps5-native-tool), and gives it its C library (libc.prx)",
+      "where": "bundle"
+    },
+    {
+      "name": "RADV for the PS5 (Mesa)",
+      "version": "0f86253f674c425052948eb3cb116c81e646a734",
+      "licence": "MIT, with parts under other licences as Mesa's docs/license.rst says",
+      "use": "The Vulkan driver inside the finished title",
+      "where": "bundle"
+    },
+    {
+      "name": "AMD FidelityFX SDK",
+      "version": "1.1.4, c6efa6bf7f2027b3ec94f28578bb5965eabb9e55",
+      "licence": "MIT",
+      "use": "FSR 3.1 upscaling, anti-aliasing and frame generation",
+      "where": "bundle"
+    },
+    {
+      "name": "DXVK",
+      "version": "3.1.1, b1a1c99ab52b687cf950d62c88bc2fa316b41663, changed for the PS5",
+      "licence": "zlib; the parts in subprojects and include as their own files say",
+      "use": "Direct3D 11 on Vulkan, inside the finished title",
+      "where": "bundle"
+    },
+    {
+      "name": "vkd3d",
+      "version": "2.1",
+      "licence": "LGPL-2.1-or-later",
+      "use": "Compiles HLSL shaders inside the finished title",
+      "where": "bundle"
+    },
+    {
+      "name": "SPIRV-Headers",
+      "version": "vulkan-sdk-1.4.363.0",
+      "licence": "MIT and CC-BY-4.0, as its LICENSE says",
+      "use": "Used to compile vkd3d",
+      "where": "bundle"
+    },
+    {
+      "name": "win_flex and win_bison",
+      "version": "2.5.25: flex 2.6.4, GNU Bison 3.8.2, GNU m4 1.4.19",
+      "licence": "BSD (flex); GPL-3.0-or-later (Bison, m4 and the port to Windows), with the Bison exception for the parsers it makes",
+      "use": "Used to compile vkd3d",
+      "where": "bundle"
+    },
+    {
+      "name": "glslang",
+      "version": "16.7.0",
+      "licence": "BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0, and GPL-3.0 with the Bison exception",
+      "use": "Compiles the shaders of DXVK",
+      "where": "bundle"
+    },
+    {
+      "name": "glslangValidator in the FidelityFX SDK",
+      "version": "as AMD passes it on",
+      "licence": "BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0, and GPL-3.0 with the Bison exception",
+      "use": "Compiles the shaders of FSR",
+      "where": "bundle"
+    },
+    {
+      "name": "Meson",
+      "version": "1.12.1",
+      "licence": "Apache-2.0",
+      "use": "Sets up the build of DXVK",
+      "where": "bundle"
+    },
+    {
+      "name": "Ninja",
+      "version": "1.13.2",
+      "licence": "Apache-2.0",
+      "use": "Runs the build of DXVK",
+      "where": "bundle"
+    },
+    {
+      "name": "libvpx",
+      "version": "1.15.2",
+      "licence": "BSD-3-Clause, with the WebM project's patent grant",
+      "use": "Plays the game's movies in the finished title",
+      "where": "bundle"
+    },
+    {
+      "name": "Opus",
+      "version": "1.5.2",
+      "licence": "BSD-3-Clause",
+      "use": "Plays the game's music in the finished title",
+      "where": "bundle"
+    },
+    {
+      "name": "react",
+      "version": "19.3.1",
+      "licence": "MIT",
+      "use": "Runs the pages of the window",
+      "where": "app"
+    },
+    {
+      "name": "react-dom",
+      "version": "19.3.1",
+      "licence": "MIT",
+      "use": "Runs the pages of the window",
+      "where": "app"
+    },
+    {
+      "name": "scheduler",
+      "version": "0.28.0",
+      "licence": "MIT",
+      "use": "Used by React",
+      "where": "app"
+    },
+    {
+      "name": "flowbite-react",
+      "version": "0.12.17",
+      "licence": "MIT",
+      "use": "Buttons, lists and dialogs of the window",
+      "where": "app"
+    },
+    {
+      "name": "@fontsource-variable/public-sans",
+      "version": "5.3.1",
+      "licence": "OFL-1.1",
+      "use": "The typeface of the window",
+      "where": "app"
+    },
+    {
+      "name": "tailwindcss",
+      "version": "4.3.5",
+      "licence": "MIT",
+      "use": "The style sheet of the window",
+      "where": "app"
+    },
+    {
+      "name": "@floating-ui/react",
+      "version": "0.27.17",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "@floating-ui/react-dom",
+      "version": "2.1.10",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "@floating-ui/dom",
+      "version": "1.8.1",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "@floating-ui/core",
+      "version": "1.7.4",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "@floating-ui/utils",
+      "version": "0.2.13",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "tabbable",
+      "version": "6.5.3",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "debounce",
+      "version": "3.0.0",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "deepmerge-ts",
+      "version": "7.1.5",
+      "licence": "BSD-3-Clause",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "klona",
+      "version": "2.0.6",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "tailwind-merge-v2",
+      "version": "2.6.1",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    },
+    {
+      "name": "tailwind-merge-v3",
+      "version": "3.4.0",
+      "licence": "MIT",
+      "use": "Used by Flowbite React",
+      "where": "app"
+    }
+  ],
+  "never": [
+    {
+      "name": "Your game: base game, update 13.0.5 and DLC",
+      "kind": "yours",
+      "why": "Your own copy. The tool reads it in place and never passes it on."
+    },
+    {
+      "name": "Your keys and firmware",
+      "kind": "yours",
+      "why": "From your own console. The tool never copies or shows the keys."
+    },
+    {
+      "name": "Microsoft's Build Tools and Windows SDK",
+      "kind": "Microsoft",
+      "why": "Microsoft's licence does not let the tools be passed on. Install them with Microsoft's own free installer."
+    },
+    {
+      "name": "Git for Windows",
+      "kind": "install",
+      "why": "It has its own installer."
+    },
+    {
+      "name": "Everything that a build makes",
+      "kind": "made from the game",
+      "why": "The title, the shaders and the packages hold the game's code or data."
+    }
+  ]
+}

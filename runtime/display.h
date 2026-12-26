@@ -69,6 +69,12 @@ const char *display_gpu(void);          /* the graphics card to use: "auto", or 
 float display_render_scale(void);
 /* renderer: which back end draws (renderer.h: RENDERER_DEFAULT or RENDERER_VULKAN; SSBU_RENDERER). */
 int display_renderer(void);
+/* upscaler: how a picture smaller than its place (render_scale below 1) is stretched to it - bilinear, or
+ * fsr: AMD FidelityFX Super Resolution 1.0 (its edge-adaptive upscale, then its sharpening, fsr_sharpness
+ * stops below the strongest: 0-2). Both read at each present (the menu changes them while playing). */
+enum { UPSCALE_BILINEAR, UPSCALE_FSR };
+int display_upscaler(void);
+float display_fsr_sharpness(void);
 /* The renderer says whether the swap chain can tear (for VRR); the flags each Present gets. */
 void display_set_tearing(int supported);
 unsigned display_present_flags(void);
@@ -113,7 +119,7 @@ void display_speed_tick(void);
 
 /* The settings menu (gpu_menu.c), which saves display.ini itself: the settings in effect, and
  * changes that take effect now. The window's size and the graphics card count at the next start. */
-typedef struct DisplaySettings { int mode, width, height, latency, hide_cursor, overlay; Pacing pacing; char gpu[64]; float render_scale; int renderer; } DisplaySettings;
+typedef struct DisplaySettings { int mode, width, height, latency, hide_cursor, overlay; Pacing pacing; char gpu[64]; float render_scale; int renderer; int upscaler; float fsr_sharpness; } DisplaySettings;
 void display_settings(DisplaySettings *out);
 const char *display_ini_path(void);
 int display_overlay(void);                /* overlay = 1: the frame-rate overlay shows from the start */
@@ -150,3 +156,5 @@ double gpu_frame_ms_last(void);                    /* the last frame timed, ms; 
 int gpu_frame_ms_stats(double *p50, double *p95);  /* the last 120 frames timed: their count, p50 and p95 in ms */
 /* text onto the clipboard, as the game window's: 1 done (Windows only; gpu_display.c) */
 int display_clipboard_copy(const char *text);
+void display_set_upscaler(int upscaler);      /* UPSCALE_*: from the next present */
+void display_set_fsr_sharpness(float stops);

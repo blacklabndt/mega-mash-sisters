@@ -11,6 +11,9 @@
 
 #include "pad.h"
 #include "input_seq.h"
+#ifdef SSBU_PS5
+#include "ps5/pad62.h"
+#endif
 
 enum { STYLE_FULLKEY = 1u << 0, STYLE_GC = 1u << 5 };
 enum { NPAD_NO1 = 0, NPAD_HANDHELD = 0x20 };
@@ -152,7 +155,11 @@ static void seq2_player_poll(u64 *buttons, i32 *lx, i32 *ly) {
 }
 static int seq_player(u32 id) { return (id == NPAD_NO1 && input_seq_on()) || (id == 1 && input_seq_on() && seq2_on); }
 int input_seq2_on(void) { return input_seq_on() && seq2_on; }
+#ifdef PAD62A
+static int keyboard_slot(void) { return -1; }   /* PAD62A: no keyboard here, so it cannot stand in for player 1's pad */
+#else
 static int keyboard_slot(void) { return input_seq_on() && !seq_keyboard ? -1 : pad_keyboard_slot(); }
+#endif
 int bench_on(void);                         /* (hle_bench.c: a test run drives player 1 alone) */
 int bench_pads(void);                       /* (... unless its play mode hands the match to the pads) */
 u64 bench_buttons(i32 *lx, i32 *ly);
@@ -168,6 +175,36 @@ int rb_slot_remote_gc(u32 id);   /* (version 12: a remote player's GameCube cont
  * match's: the game's slot of this game's number reads the slot its player picked its fighter with: hle_rb_core.c) */
 u32 rb_slot_phys(u32 id);
 
+#ifdef PAD62A
+/* PAD62A: connected while the pad is there, and a moment longer. Before player 1's pad has been found the player is
+ * connected all the same: the pads are found on another thread, and the game must not start without a player. */
+static u32 pad_style(u32 id) {
+    static SRWLOCK lock62 = SRWLOCK_INIT;
+    static Pad62Slot slots62[PAD_SLOTS];
+    static int scripted = -1;
+    if (scripted < 0) scripted = getenv("SSBU_INPUT") != NULL;
+    if (id >= PAD_SLOTS) return 0;
+    if (rb_slot_remote(id)) return rb_slot_remote_gc(id) ? STYLE_GC : STYLE_FULLKEY;
+    if (bench_on() && !bench_pads()) return id == NPAD_NO1 ? STYLE_FULLKEY : 0;
+    u32 ph = rb_slot_phys(id);
+    if (ph >= PAD_SLOTS) return 0;
+    if (seq_player(ph)) return STYLE_FULLKEY;
+    AcquireSRWLockExclusive(&lock62);
+    PadState p;
+    int there = pad_get(ph, &p), event;
+    u64 now = GetTickCount64(), since = slots62[ph].since;
+    int was_gone = slots62[ph].gone, sees = pad62_look(&slots62[ph], there, p.gc != 0, ph == NPAD_NO1, now, &event);
+    ReleaseSRWLockExclusive(&lock62);
+    if (event == PAD62_LOST) fprintf(stderr, "[pad62] player %u: the controller is gone, waiting %u ms\n", ph + 1, PAD62_HOLD_MS);
+    if (event == PAD62_GONE) fprintf(stderr, "[pad62] player %u: disconnected for the game\n", ph + 1);
+    if (event == PAD62_BACK)
+        fprintf(stderr, "[pad62] player %u: the controller is back after %llu ms%s\n", ph + 1, (unsigned long long)(now - since),
+                was_gone ? ", connected for the game" : " (the game was not told)");
+    if (!sees && ph == NPAD_NO1 && scripted) sees = 1;
+    return sees == 2 ? STYLE_GC : sees ? STYLE_FULLKEY : 0;
+}
+static int pad_connected(u32 id) { return pad_style(id) != 0; }
+#else
 /* A player is connected while a pad drives it, while it is the keyboard's, and (player 1) during
  * a scripted run. */
 static int pad_connected(u32 id) {
@@ -189,6 +226,7 @@ static u32 pad_style(u32 id) {
     u32 ph = rb_slot_phys(id);
     return !seq_player(ph) && pad_get(ph, &p) && p.gc ? STYLE_GC : STYLE_FULLKEY;
 }
+#endif
 int hid_slot_is_gc(u32 id) { return pad_style(id) == STYLE_GC; }   /* (hle_rb_core.c: this player's choice says so) */
 
 static const char *const BUTTON_NAMES[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK", "L", "R", "ZL", "ZR", "PLUS", "MINUS",
@@ -197,7 +235,37 @@ static const char *const BUTTON_NAMES[] = {"A", "B", "X", "Y", "LSTICK", "RSTICK
 /* SSBU_INPUT="<seconds>:<button>[/<hold seconds>],...": press each button at that time, for a
  * quarter second unless a hold is given (for automated runs). SLEFT, SUP, SRIGHT and SDOWN
  * push the left stick. */
+#ifdef _WIN32
+/* An offline reference run can press A on a visually identified frame. The
+ * named event is unique to that run, so it cannot send input to other apps. */
+static INIT_ONCE reference_once = INIT_ONCE_STATIC_INIT;
+static HANDLE reference_event;
+static volatile LONG64 reference_release;
+
+static BOOL CALLBACK open_reference_button(PINIT_ONCE once, PVOID param, PVOID *context) {
+    (void)once; (void)param; (void)context;
+    const char *spec = getenv("SSBU_INPUT");
+    const char prefix[] = "event:Local\\WindowSmashReference-";
+    if (spec && !strncmp(spec, prefix, sizeof prefix - 1)) {
+        reference_event = OpenEventA(SYNCHRONIZE, FALSE, spec + 6);
+        if (!reference_event) rt_nro_event("input-event-error", "", "", GetLastError());
+    }
+    return TRUE;
+}
+#endif
+
 static u64 scripted_buttons(i32 *lx, i32 *ly) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&reference_once, open_reference_button, NULL, NULL);
+    if (reference_event) {
+        LONG64 now = (LONG64)GetTickCount64();
+        if (WaitForSingleObject(reference_event, 0) == WAIT_OBJECT_0) {
+            InterlockedExchange64(&reference_release, now + 400);
+            rt_nro_event("sampled-A", "", "", 0);
+        }
+        return now < InterlockedCompareExchange64(&reference_release, 0, 0) ? 1ull << B_A : 0;
+    }
+#endif
     static struct { double at, hold; int button; } presses[128];
     static int ready = -1;   /* the count, published once the list is complete (for every thread) */
     static const char *const STICK[] = {"SLEFT", "SUP", "SRIGHT", "SDOWN"};
@@ -224,6 +292,11 @@ static u64 scripted_buttons(i32 *lx, i32 *ly) {
     u64 buttons = 0;
     for (int i = 0; i < count; i++) {
         if (now < presses[i].at || now >= presses[i].at + presses[i].hold) continue;
+#ifdef _WIN32
+        static unsigned char traced[128];
+        if (presses[i].button == B_A && !__atomic_exchange_n(&traced[i], 1, __ATOMIC_RELAXED))
+            rt_nro_event("sampled-A", "", "", (u64)i);
+#endif
         switch (presses[i].button) {
         case 100: *lx = -32767; break;
         case 101: *ly = 32767; break;
@@ -293,6 +366,17 @@ static void npad_state(u64 out, u32 id, u32 style) {
     if (!rb_pad_sampling(&smp)) smp = (u64)InterlockedIncrement64(&sampling);
     st64(out, smp);
     st64(out + 8, buttons);
+#ifdef SSBU_TRACE_MATCH_INPUT
+    if (id == NPAD_NO1 && attributes) {
+        static unsigned previous_plus;
+        unsigned plus = (buttons >> B_PLUS) & 1u;
+        if (__atomic_exchange_n(&previous_plus, plus, __ATOMIC_RELAXED) != plus) {
+            extern void rt_trace_match_start(void);
+            rt_nro_event(plus ? "game-plus-down" : "game-plus-up", "", "", GetTickCount64());
+            if (plus) rt_trace_match_start();
+        }
+    }
+#endif
     st32(out + 16, (u32)lx); st32(out + 20, (u32)ly);
     st32(out + 24, (u32)rx); st32(out + 28, (u32)ry);
     st32(out + 32, attributes);
@@ -344,6 +428,31 @@ HLE(_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE) { (v
 HLE(_ZN2nn3hid21StartLrAssignmentModeEv) { (void)c; }
 HLE(_ZN2nn3hid20StopLrAssignmentModeEv) { (void)c; }
 
+#ifdef PAD62B
+/* ---- PAD62B: motion from the pad ------------------------------------------------- */
+int pad62_sample(unsigned pad, Pad62Raw *out, uint64_t *us);   /* (ps5/pad.c; pad n is player n + 1) */
+static int motion62(u32 id, Pad62Motion *m, Pad62Track *out) {
+    static SRWLOCK lock62 = SRWLOCK_INIT;
+    static Pad62Track tracks[4];
+    static u8 told[4];
+    Pad62Raw raw;
+    uint64_t us;
+    if (id >= 4 || !pad62_sample(id, &raw, &us) || !pad62_convert(&raw, m)) return 0;
+    AcquireSRWLockExclusive(&lock62);
+    pad62_track(&tracks[id], m, us);
+    *out = tracks[id];
+    int side = -1;   /* the way gravity points, told once for each: enough to check the axes by turning the pad */
+    for (int i = 0; i < 3; i++) if (m->accel[i] > 0.9f || m->accel[i] < -0.9f) side = 2 * i + (m->accel[i] < 0);
+    int tell = side >= 0 && !(told[id] >> side & 1);
+    if (tell) told[id] |= (u8)(1u << side);
+    ReleaseSRWLockExclusive(&lock62);
+    if (tell) fprintf(stderr, "[pad62] motion, player %u: gravity along %c%c (pad: accel %.2f %.2f %.2f, gyro %.2f %.2f %.2f, turned %.2f %.2f %.2f %.2f)\n",
+                      id + 1, side & 1 ? '-' : '+', "xyz"[side / 2], raw.accel[0], raw.accel[1], raw.accel[2],
+                      raw.gyro[0], raw.gyro[1], raw.gyro[2], raw.q[0], raw.q[1], raw.q[2], raw.q[3]);
+    return 1;
+}
+#endif
+
 /* ---- motion: a controller lying still -------------------------------------------- */
 HLE(_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE) {
     i32 n = (i32)c->x[1] < 1 ? (i32)c->x[1] : 1;
@@ -351,7 +460,14 @@ HLE(_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util1
     c->x[0] = (u32)n;
 }
 HLE(_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE) { (void)c; }
-HLE(_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE) { c->x[0] = 1; }
+HLE(_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE) {
+#ifdef PAD62B
+    Pad62Motion m;
+    Pad62Track t;
+    if (motion62(ld32(c->x[0]) >> 8, &m, &t)) { c->x[0] = t.resting; return; }
+#endif
+    c->x[0] = 1;
+}
 /* SixAxisSensorState, 0x60 bytes: deltas, sampling, acceleration, angular velocity, angle,
  * then a 3x3 orientation (identity at rest), attributes. */
 HLE(_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE) {
@@ -365,6 +481,16 @@ HLE(_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisS
     memcpy(P(void, s + 0x44), &one, 4);
     memcpy(P(void, s + 0x54), &one, 4);
     st32(s + 0x58, 1);
+#ifdef PAD62B
+    Pad62Motion m;
+    Pad62Track t;
+    if (motion62(ld32(c->x[1]) >> 8, &m, &t)) {
+        memcpy(P(void, s + 0x10), m.accel, 12);
+        memcpy(P(void, s + 0x1C), m.turn, 12);
+        memcpy(P(void, s + 0x28), t.angle, 12);
+        memcpy(P(void, s + 0x34), m.dir, 36);
+    }
+#endif
 }
 HLE(_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm) { c->x[0] = RESULT(202, 100); }
 HLE(_ZN2nn3hid23StartSevenSixAxisSensorEv) { c->x[0] = 0; }

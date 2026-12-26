@@ -1,0 +1,4 @@
+s40_tools              Check the tools
+s10_inputs             Look at your game files
+s73_shader_compile     Shaders: compile them
+s65_package            Make the install package

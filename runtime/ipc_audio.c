@@ -29,6 +29,9 @@
 #include <string.h>
 
 #include "ipc.h"
+#ifdef SSBU_PS5
+#include "ps5/audio.h"
+#endif
 #include "audio.h"
 #include "display.h"    /* (display_ini_path) */
 #include "settings.h"
@@ -39,6 +42,12 @@
 #include <audioclient.h>
 #elif defined __APPLE__
 #include <SDL3/SDL.h>
+#elif defined __ORBIS__
+/* (PS4, PS5: sceAudioOut plays what feed hands out, from a thread of ours: start_output) */
+int32_t sceAudioOutInit(void);
+int32_t sceAudioOutOpen(int32_t user, int32_t type, int32_t index, uint32_t frames, uint32_t rate, uint32_t format);
+int32_t sceAudioOutOutput(int32_t handle, const void *data);
+int32_t sceAudioOutSetVolume(int32_t handle, int32_t channels, int32_t *volume);
 #else
 #include <SDL.h>
 #endif
@@ -364,6 +373,52 @@ static int start_output(void) {
     }
     CloseHandle(opened);
     return ok;
+}
+
+#elif defined __ORBIS__
+/* ---- sceAudioOut: its output call blocks until the grain before plays, so a thread hands it
+ * feed's sound a grain at a time, for ever.
+ * REVIEW: with upstream's queue the lead is DEFAULT_LEAD_MS (20 ms, SSBU_AUDIO_LATENCY_MS), not what the
+ * port kept before; not listened to on the console yet. */
+#define GRAIN 256   /* frames a call: ~5.3 ms at 48 kHz */
+static int out_port;
+
+static DWORD WINAPI audio_thread(LPVOID arg) {
+    (void)arg;
+    SetThreadDescription(GetCurrentThread(), L"audio out");
+    static i16 grains[2][GRAIN * CHANNELS];   /* (two: the one before may still be playing) */
+    for (int k = 0;; k ^= 1) {
+        feed((u8 *)grains[k], (u32)sizeof grains[k]);
+#ifdef SSBU_PS5
+        if (ps5_audio_submit(out_port, grains[k]) < 0) Sleep(6);
+#else
+        sceAudioOutOutput(out_port, grains[k]);
+#endif
+    }
+}
+
+static int start_output(void) {
+#ifdef SSBU_PS5
+    _Static_assert(GRAIN == PS5_AUDIO_FRAMES && RATE == PS5_AUDIO_RATE, "the port's output format");
+    out_port = ps5_audio_open();
+    if (out_port < 0) { fprintf(stderr, "[audio] cannot open PS5 stereo output (%#x)\n", (unsigned)out_port); return 0; }
+#else
+    int32_t r = sceAudioOutInit();
+    out_port = r == 0 || r == (int32_t)0x8026000E ? sceAudioOutOpen(0xFF, 0, 0, GRAIN, RATE, 1) : -1;   /* (the main port; S16 stereo) */
+    if (out_port < 0) { fprintf(stderr, "[audio] no sceAudioOut port (%#x, %#x)\n", (unsigned)r, (unsigned)out_port); return 0; }
+    int32_t volume[2] = {32768, 32768};   /* (0 dB) */
+    sceAudioOutSetVolume(out_port, 0x3, volume);
+#endif
+    HANDLE thread = CreateThread(NULL, 0, audio_thread, NULL, 0, NULL);
+    if (!thread) {
+#ifdef SSBU_PS5
+        ps5_audio_close(out_port);
+#endif
+        return 0;
+    }
+    CloseHandle(thread);
+    fprintf(stderr, "[audio] sceAudioOut port %#x, %d Hz, %d-sample periods\n", (unsigned)out_port, RATE, GRAIN);
+    return 1;
 }
 
 #else

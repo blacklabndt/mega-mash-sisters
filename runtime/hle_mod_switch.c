@@ -13,11 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
-#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#ifndef __ORBIS__
+#include <spawn.h>
+#include <sys/wait.h>
 extern char **environ;
+#endif
 #endif
 
 #include "host.h"
@@ -32,6 +34,8 @@ static void root_from(const char *data_dir) {
     snprintf(rel, sizeof rel, "%s/../..", data_dir && *data_dir ? data_dir : "dump/modules");
 #ifdef _WIN32
     if (!GetFullPathNameA(rel, sizeof root, root, NULL)) snprintf(root, sizeof root, "%s", rel);
+#elif defined(__ORBIS__)
+    snprintf(root, sizeof root, "%s", rel);   /* (left relative: rt_ps4_path finds it under the data folder or /app0) */
 #else
     /* (realpath with its own buffer: a caller's must hold PATH_MAX, and glibc's _FORTIFY_SOURCE - Gentoo's and others'
      * default - aborts the game with "buffer overflow detected" when it is smaller, as root's 1024 is: #516) */
@@ -107,6 +111,12 @@ static int run_python(const char *args, DWORD wait_ms) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return (int)code;
+}
+#elif defined(__ORBIS__)
+static int run_python(const char *args, DWORD wait_ms) {
+    (void)wait_ms;
+    fprintf(stderr, "[mods] a console runs no Python: \"%s\" was not done\n", args);
+    return -1;
 }
 #else
 static int run_python(const char *args, DWORD wait_ms) {

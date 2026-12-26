@@ -39,6 +39,10 @@ static ID3D11VertexShader *vs;
 static ID3D11PixelShader *ps, *ips;   /* (ips: ovl_image's picture) */
 static ID3D11InputLayout *layout;
 static ID3D11Buffer *vbuf, *cbuf;
+#ifdef SSBU_COMPACT_HUD
+#define HUD_QUADS 512
+static ID3D11Buffer *hud_vbuf;
+#endif
 static ID3D11ShaderResourceView *atlas, *img_srv;
 static unsigned img_made;   /* the version img_srv holds */
 static ID3D11SamplerState *sampler;
@@ -164,6 +168,11 @@ static int init(ID3D11Device *dev) {
     D3D11_BUFFER_DESC vb = {sizeof verts, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     D3D11_BUFFER_DESC cb = {16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
     ID3D11Device_CreateBuffer(dev, &vb, NULL, &vbuf);
+#ifdef SSBU_COMPACT_HUD
+    /* Avoid discarding an entire menu-sized allocation for a short FPS graph. */
+    vb.ByteWidth = HUD_QUADS * 6 * sizeof(Vertex);
+    ID3D11Device_CreateBuffer(dev, &vb, NULL, &hud_vbuf);
+#endif
     ID3D11Device_CreateBuffer(dev, &cb, NULL, &cbuf);
     D3D11_SAMPLER_DESC sd = {D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP,
                              D3D11_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D11_COMPARISON_NEVER, {0}, 0, 0};
@@ -569,9 +578,13 @@ static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTarget
     D3D11_MAPPED_SUBRESOURCE m;
     unsigned quads = nverts, pic = image_ready(dev) && nverts + img.n * 6 <= MAX_QUADS * 6 ? (unsigned)img.n * 6 : 0, under = pic ? (unsigned)img.under * 6 : 0;
     if (pic) nverts += image_parts(&verts[nverts]);
-    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
+    ID3D11Buffer *stream = vbuf;
+#ifdef SSBU_COMPACT_HUD
+    if (hud_vbuf && nverts <= HUD_QUADS * 6) stream = hud_vbuf;   /* (counted with the picture's parts) */
+#endif
+    if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)stream, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
     memcpy(m.pData, verts, nverts * sizeof *verts);
-    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)vbuf, 0);
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)stream, 0);
     if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         float inv[4] = {1.0f / (float)w, 1.0f / (float)h, 0, 0};
         memcpy(m.pData, inv, sizeof inv);
@@ -586,7 +599,7 @@ static void draw(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTarget
     ID3D11DeviceContext_OMSetDepthStencilState(ctx, NULL, 0);
     ID3D11DeviceContext_IASetInputLayout(ctx, layout);
     ID3D11DeviceContext_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &vbuf, &stride, &offset);
+    ID3D11DeviceContext_IASetVertexBuffers(ctx, 0, 1, &stream, &stride, &offset);
     ID3D11DeviceContext_VSSetShader(ctx, vs, NULL, 0);
     ID3D11DeviceContext_VSSetConstantBuffers(ctx, 0, 1, &cbuf);
     ID3D11DeviceContext_PSSetSamplers(ctx, 0, 1, &sampler);

@@ -295,6 +295,9 @@ void nv_cache_check(int vulkan) {
  * (build-linux/ssbu), so one set lives there. Does nothing when __GL_SHADER_DISK_CACHE_PATH is set already (the
  * player's own choice, or a call before this one: the game, then the warm pass) or SSBU_NV_CACHE=0; another
  * driver ignores these variables. Call it before DXVK or the Vulkan loader loads the driver. */
+#ifdef __ORBIS__   /* (no NVIDIA driver on a console) */
+void nv_cache_vulkan_setup(const char *shader_cache_dir) { (void)shader_cache_dir; }
+#else
 void nv_cache_vulkan_setup(const char *shader_cache_dir) {
     const char *on = getenv("SSBU_NV_CACHE");
     if (on && !strcmp(on, "0")) return;
@@ -326,6 +329,7 @@ void nv_cache_vulkan_setup(const char *shader_cache_dir) {
     }
     fprintf(stderr, "[gfx] NVIDIA's shader cache: the game's own folder %s (%s)\n", dir, said);
 }
+#endif
 void nv_cache_check(int vulkan) { (void)vulkan; }
 uint64_t nv_cache_trim(const char *dir, uint64_t cap, uint64_t keep_ms, uint32_t *removed, uint64_t *removed_bytes) {
     (void)dir; (void)cap; (void)keep_ms;

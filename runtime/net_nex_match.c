@@ -247,7 +247,7 @@ static void leave(NexServer *s, uint64_t pid, NexSession *ms, uint32_t kind) {
     ms->nparticipants--;
     if (!ms->nparticipants) {
         nex_log(s, 1, "gathering %u closed", ms->gid);
-        s->store.remove(s->store.ctx, ms->gid);
+        (s->store.remove)(s->store.ctx, ms->gid);   /* (in brackets: remove is a macro in the PS5 build) */
         return;
     }
     if (ms->owner != pid) notify1(s, ms->owner, kind, pid, ms->gid, pid);
@@ -761,7 +761,7 @@ static uint32_t mk_unregister(NexServer *s, NexConn *c, NexIn *in, NexOut *out) 
         uint64_t others[NEX_MAX_PARTICIPANTS + 1];
         uint32_t k = 0;
         for (uint32_t i = 0; i < ms->nparticipants; i++) if (ms->participants[i] != c->pid) others[k++] = ms->participants[i];
-        s->store.remove(s->store.ctx, gid);
+        (s->store.remove)(s->store.ctx, gid);
         nex_notify(s, others, k, N_GATHERING_UNREGISTERED, c->pid, gid, 0, "", 0);
     }
     no_u8(out, 1);

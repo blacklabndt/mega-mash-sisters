@@ -49,6 +49,9 @@ static struct {
 } queue = {.lock = SRWLOCK_INIT};
 
 u64 present_frames(void) { return queue.frames; }
+#ifdef SSBU_PS5
+#include "ps5/pacing.h"
+#endif
 
 /* Who holds the queue's lock, and since when (freeze reports: an SRW lock has no owner field). */
 static volatile DWORD queue_holder;
@@ -171,11 +174,21 @@ void vi_lat_poll(u64 buttons) {
 static int ready_on = -1; static double ready_poll_ms = 12;
 static volatile u64 ready_mark[SLOTS];   /* (the done mark of the slot's drawing job; 0 not known yet) */
 static volatile int ready_last_q = -1;
+#ifdef SSBU_PS5
+static int ready_hold;   /* SSBU_VI_READY=1 or 2 */
+#endif
 static void ready_init(void) {
     if (ready_on >= 0) return;
     const char *e = getenv("SSBU_VI_READY"), *p = getenv("SSBU_VI_READY_POLL_MS");
     ready_on = e && *e == '2' ? 2 : !(e && *e == '0');   /* on unless SSBU_VI_READY=0; 2 (tests): in every frame, not only an Online match's */
     if (p && *p) ready_poll_ms = atof(p);
+#ifdef SSBU_PS5
+    /* (the console keeps the marks, for [vi-cadence]'s count, but does not wait: the wait - up to ready_poll_ms, spinning on
+     * this thread - also holds back the refresh signal and the buffer the game starts its next frame with, and the drawing
+     * ends close to the refresh there far more often than on a PC. Not measured on the console: SSBU_VI_READY=1 waits) */
+    ready_hold = e && (*e == '1' || *e == '2');
+    if (!ready_hold) { fprintf(stderr, "[display] a queued picture is shown at its refresh, drawn or not (SSBU_VI_READY=1: wait until it is drawn)\n"); return; }
+#endif
     if (ready_on) fprintf(stderr, "[display] a queued picture waits until it is drawn (SSBU_VI_READY on (set SSBU_VI_READY=0 to turn off), poll %.1f ms)\n", ready_poll_ms);
 }
 /* (hle_nv.c, the game's thread, before a submission is queued: its done mark is mark + 1) */
@@ -208,6 +221,9 @@ static volatile int ready_grace;   /* (refreshes left after a vi_rb_load) */
 static LONG64 vi_ready_waited;   /* (the last refresh's wait for the card to finish drawing the oldest slot) */
 static int vi_ready_active(void) {
     int rb_online_match_now(void), rb_net_fight_now(void), game_fight_on(void);   /* (hle_rb_core.c, hle_latency.c) */
+#ifdef SSBU_PS5
+    if (!ready_hold) return 0;
+#endif
     /* (offline: in a fight only - the flashbacks were there; menus, movies and loads queue a picture and may submit
      * nothing after it for a while, and the wait would then show nothing new for up to 50 ms a refresh) */
     if ((!rb_net_fight_now() && game_fight_on()) || rb_online_match_now() > 0 || ready_on == 2) return 1;
@@ -334,19 +350,37 @@ static int take_oldest_held(int hold) {
 /* Shown outside the queue's lock: a present can wait for the graphics card (frames behind), and
  * meanwhile the game queues its next frame and goes on with the one after. */
 static LONG64 show_waited;   /* (low_latency: the last show's wait for the card, in performance-counter ticks) */
+#ifdef PS5_FRAME_GEN
+#include "ps5/frame_gen_vi.h"
+#endif
 static void show_held(int hold);
 static void show(void) { show_held(0); }
 static void show_held(int hold) {   /* (hold: the buffer event is left to ll_release_held) */
+#ifdef SSBU_PS5
+    u64 pace_start = rt_now_ns();
+#endif
     LARGE_INTEGER w0, w1;
     QueryPerformanceCounter(&w0);
     gpu_queue_wait(shown_mark);   /* the frame drawn: what was submitted before it was queued has run */
     QueryPerformanceCounter(&w1);
     show_waited = w1.QuadPart - w0.QuadPart;
+#ifdef SSBU_PS5
+    u64 pace_waited = rt_now_ns();
+#endif
+#ifdef PS5_FRAME_GEN
+    fg_vi_drawn(pace_start, pace_waited);
+#endif
     if (report_draws) input_seq_presented(gpu_queue_draws(shown_mark));
     double p0 = lat_tf ? lat_ms() : 0;
     extern volatile int gpu_lat_shown_known; extern volatile u32 gpu_lat_shown_tick;
     gpu_lat_shown_known = 0;
     present_frame(shown, shown_size);
+#ifdef SSBU_PS5
+    pace_shown(pace_start, pace_waited);
+#endif
+#ifdef PS5_FRAME_GEN
+    fg_vi_presented();
+#endif
     test_fight_presented();
     { void perf_frame_shown(void); perf_frame_shown(); }   /* (debug_perf_session.c: the session's summary) */
     if (lat_tf) lat_line("S %.3f %.3f %llu %lld %u %u %d %d %d\n", p0, lat_ms(), (unsigned long long)queue.frames, test_fight_frame,
@@ -454,7 +488,11 @@ static int gft_refresh_next;
 static u64 gft_total;
 int gpu_timestamps_on(void) {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("SSBU_GPU_TIMESTAMPS"); on = !(e && *e && atoi(e) == 0); }
+    if (on < 0) { const char *e = getenv("SSBU_GPU_TIMESTAMPS"); on = !(e && *e && atoi(e) == 0);
+#ifdef SSBU_PS5   /* (only low_latency's report reads them, and it is off there: no queries unless asked for) */
+        on = e && atoi(e) > 0;
+#endif
+    }
     return on;
 }
 static void gft_refreshed(LONG64 at) {
@@ -688,6 +726,9 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         if (!fast) {
             display_wait_tick();   /* the next refresh (display.ini's pacing and frame_rate) */
             refresh_at = qpc_now();
+#ifdef PS5_FRAME_GEN
+            fg_vi_refresh();
+#endif
             gft_refreshed(refresh_at);
             if (lat_tf) lat_tick_ms = lat_ms();
             LONG m = display_tick_mult();
@@ -698,8 +739,17 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         LONG64 d = fast ? 0 : ll_delay();
         int hold = d > 0 && ll_hold_on();
         queue_lock();
+#ifdef PS5_FRAME_GEN
+        if (!fast && fg_vi_hold()) not_drawn = 1;
+#endif
         int oldest = not_drawn ? -1 : take_oldest_held(hold);
         u64 draw_mark = !fast && oldest >= 0 ? ready_mark[oldest] : 0;
+#ifdef SSBU_PS5
+        if (!fast) pace_take(oldest, oldest < 0 || vi_slot_drawn(oldest), oldest < 0 ? 0 : shown_left);
+#endif
+#ifdef PS5_FRAME_GEN
+        if (!fast) fg_vi_taken(oldest, pace.dequeued);
+#endif
         /* (rollback, fast and nothing queued: wait for the game's next frame - up to 2 ms, then a refresh
          * all the same - rather than signal refreshes in a spin: thousands of them, each through the
          * kernel's lock, and the game counted them as dropped refreshes) */
@@ -754,7 +804,16 @@ static DWORD WINAPI vsync_thread(LPVOID unused) {
         ll_release = ll_prev_release = fast ? 0 : qpc_now();
         queue_unlock();
         if (lat_tf && !fast) lat_line("R %.3f %.3f\n", lat_ms(), lat_tick_ms);   /* (the signal; the refresh it is for: low_latency's hold between) */
+#ifdef PS5_FRAME_GEN
+        if (!vi_signalled)   /* (lm_signal_once: the game has it already) */
+#endif
         kernel_signal_event(queue.vsync_event);
+#ifdef PS5_FRAME_GEN
+        vi_signalled = 0;
+#endif
+#ifdef SSBU_PS5
+        if (!fast) pace_report();
+#endif
     }
 }
 
@@ -955,6 +1014,9 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
         {   extern volatile LONG rb_vi_point; extern volatile LONG rb_fast;   /* (hle_rb_core.c rb_wait_point, called once this request is answered) */
             if (rb_fast <= 0) rb_vi_point = slot < 0 ? 2 : 1; }
 #endif
+#ifdef PS5_FRAME_GEN
+        fg_vi_dequeued(slot);
+#endif
         if (slot < 0) {
             w32(out, 0xFFFFFFFF);
             w32(out, 0);
@@ -962,6 +1024,9 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
             break;
         }
         queue.slots[slot].state = DEQUEUED;
+#ifdef SSBU_PS5
+        pace_dequeued(slot);
+#endif
         w32(out, (u32)slot);
         w32(out, 1);                       /* a fence follows: flattened, 0x24 bytes, no file descriptors */
         w32(out, 0x24); w32(out, 0);
@@ -1003,6 +1068,9 @@ static void transact(u32 code, In *in, Out *out, Cpu *c) {
                 fast_freed = 1;
             } else if (speed_mode || rb_fast > 0) WakeConditionVariable(&queue.queued);
         }
+#ifdef PS5_FRAME_GEN
+        if (slot < SLOTS) fg_vi_queued((int)slot);
+#endif
         queue_output(out);
         w32(out, 0);
         break;

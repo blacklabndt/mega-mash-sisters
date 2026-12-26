@@ -1,0 +1,8 @@
+== s40_tools: up to date
+== s10_inputs: running
+   why: an input is newer than the results
+   reading 3 files
+== s10_inputs: done, 75 s
+== s73_shader_compile: running
+   why: not run yet
+   progress 34145 of 68290 (50 %)

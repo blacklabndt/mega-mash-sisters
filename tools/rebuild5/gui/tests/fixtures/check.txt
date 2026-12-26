@@ -1,0 +1,8 @@
+-- s40_tools
+ok    results are there and valid
+-- s10_inputs
+FAIL  game_base: E:\my-game\base.nsp does not exist
+-- s73_shader_compile
+warn  12 shaders fewer than expected
+
+1 failures, 1 warnings, 1 ok

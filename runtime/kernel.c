@@ -87,6 +87,19 @@ struct KWaitNode { KThread *thread; KObject *object; KWaitNode *prev, *next; u32
 typedef struct Region { u64 base, size; u32 state, perm; } Region;
 
 static CRITICAL_SECTION klock;
+#ifdef __ORBIS__
+/* Who took the kernel's lock last, for a freeze report: the holder of a lock a frozen game waits
+ * on may be no guest thread (v00.25's freeze: thread 101217), whose stack is then shown too. */
+static pthread_t klock_pt;
+static volatile DWORD klock_pt_tid;
+static void klock_enter(void) {
+    EnterCriticalSection(&klock);
+    klock_pt = pthread_self();
+    klock_pt_tid = GetCurrentThreadId();
+}
+#else
+#define klock_enter() EnterCriticalSection(&klock)
+#endif
 /* The threads running or named by a handle (an exited one stays while its handle is open: it may
  * still be waited on), or without recycling every thread the kernel made. */
 static KThread *threads[1024];
@@ -134,7 +147,7 @@ void (*kernel_rb_park)(void *kthread);
 static void rb_park(KThread *me) {
     LeaveCriticalSection(&klock);
     if (kernel_rb_park) kernel_rb_park(me);
-    EnterCriticalSection(&klock);
+    klock_enter();
 }
 
 /* (rollback) Frames still to run again after a load (hle_rb_core.c sets it; the vsync thread,
@@ -432,7 +445,7 @@ static void unmap_range(u64 base, u64 size) {
  * half-moved table) */
 void kernel_add_region(u64 base, u64 size, u32 state, u32 perm) {
     if (!size) return;
-    EnterCriticalSection(&klock);
+    klock_enter();
     if (!merges(state)) insert_region(base, size, state, perm);
     else {
         unmap_range(base, size);   /* (mapped again over itself: the new mapping is the one there) */
@@ -483,7 +496,7 @@ static int map_guarded(u64 addr, u64 size);   /* (see "memory mappings") */
  * inaccessible. Under the lock, so it cannot be unmapped between the look and the read. */
 int kernel_read64(u64 addr, u64 *out) {
     int ok = 0;
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 i = 0, hi = region_count;
     while (i < hi) {
         u32 mid = (i + hi) / 2;
@@ -653,13 +666,13 @@ int kernel_ring_frames(void) {
     return n >= 2 && n <= 64 ? (int)n : 0;
 }
 
-void kernel_memory_hold(void) { EnterCriticalSection(&klock); }
+void kernel_memory_hold(void) { klock_enter(); }
 void kernel_memory_release(void) { LeaveCriticalSection(&klock); }
 
 /* (merged only inside one watched area, or outside them all: the stack area ends where the
  * thread-local one starts, and a question of the write watch is about one area) */
 u32 kernel_writable_ranges(KernelRange *out, u32 max) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 n = 0;
     KernelRange last = {0, 0, 0};
     KWatch *last_area = NULL;
@@ -751,7 +764,7 @@ static void unguard_source(u32 i) {
 
 /* For the status lines: the mappings made and what their copies took. */
 void kernel_map_status(void) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     fprintf(stderr, "[status] memory mappings: %llu made (%.1f MiB in all), %u mapped now (at most %u at once, of 1024); %.1f ms copying",
             maps_made, (double)map_bytes / (1 << 20), maps_live, maps_peak, (double)map_copy_ns / 1e6);
     if (map_guard) fprintf(stderr, "; %llu sources made inaccessible while mapped (SSBU_MAP_GUARD)", maps_guarded);
@@ -1014,7 +1027,7 @@ void kernel_dcd_hold(int on) {
     dcd_held = 1;
     if (!dcd.kept || dcd_fight) return;   /* (in a rollback fight: its own rules, kernel_rb_defer_fight) */
     u64 t0 = now_ns();
-    EnterCriticalSection(&klock);   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
+    klock_enter();   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
     AcquireSRWLockExclusive(&dcd_lock);
     long long freed = dcd_fight ? 0 : dcd_end(&dcd, 1, dcd_mapped, dcd_release, NULL);
     long long calls = dcd_out_calls, pages = dcd_out_pages, capped = dcd_out_capped;
@@ -1033,7 +1046,7 @@ void kernel_rb_defer_fight(int on) {
     if (dcd_mode_now() <= 0) return;
     if (on) { if (!dcd_fight) kernel_dcd_hold(1); dcd_fight = 1; return; }   /* (what SSBU_DCDEFER_ALL kept before: let go first) */
     if (!dcd_fight) return;
-    EnterCriticalSection(&klock);   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
+    klock_enter();   /* (no MapPhysicalMemory / UnmapPhysicalMemory meanwhile) */
     AcquireSRWLockExclusive(&dcd_lock);
     dcd_fight = 0;
     long long freed = dcd.kept ? dcd_end(&dcd, dcd_mode, dcd_mapped, dcd_release, NULL) : 0;
@@ -1199,6 +1212,42 @@ static KThread *new_thread(u64 entry, u64 arg, u64 stack_top, i32 priority, i32 
  * which on macOS leaves the signal mask alone - nothing changes it on a guest thread.) */
 static __thread jmp_buf *exit_point;
 #endif
+#ifdef __ORBIS__
+/* The PS4: the guest thread's state, for the crash and freeze reports (host.c: its registers as
+ * its code last stored them, and the guest's own frame records from there). */
+__thread Cpu *rt_cpu_current;
+
+/* And the last memory calls (the heap, mappings, physical memory), for the stop and crash reports:
+ * what the guest had asked of the kernel before an abort over its memory (v00.16: FreeMemoryPages
+ * refused a range, the game stopped). Written under the kernel's lock, read without it. */
+static struct MemoryCall { u64 when, addr, src, size; u32 svc, thread; } memory_calls[64];
+static u32 memory_call_count;
+
+static void note_memory_call(u32 svc, const KThread *t, u64 addr, u64 src, u64 size) {
+    memory_calls[memory_call_count % 64] = (struct MemoryCall){now_ns(), addr, src, size, svc, t ? (u32)t->id : 0};
+    memory_call_count++;
+}
+
+void kernel_memory_calls(void (*line)(const char *text)) {
+    char text[160];
+    u32 n = memory_call_count, first = n > 64 ? n - 64 : 0;
+    snprintf(text, sizeof text, "the kernel's last memory calls (%u in all; now %.3f s):\n", n, now_ns() / 1e9);
+    line(text);
+    for (u32 i = first; i < n; i++) {
+        const struct MemoryCall *m = &memory_calls[i % 64];
+        const char *what = m->svc == 0x01 ? "SetHeapSize" : m->svc == 0x04 ? "MapMemory" : m->svc == 0x05 ? "UnmapMemory" :
+                           m->svc == 0x2C ? "MapPhysicalMemory" : "UnmapPhysicalMemory";
+        if (m->svc == 0x04 || m->svc == 0x05)
+            snprintf(text, sizeof text, "  %9.3f s  thread %-3u %-19s %#llx + %#llx (from %#llx)\n", m->when / 1e9, m->thread, what, m->addr, m->size, m->src);
+        else
+            snprintf(text, sizeof text, "  %9.3f s  thread %-3u %-19s %#llx + %#llx\n", m->when / 1e9, m->thread, what, m->addr, m->size);
+        line(text);
+    }
+}
+#define NOTE_MEMORY_CALL(svc, addr, src, size) note_memory_call(svc, me, addr, src, size)
+#else
+#define NOTE_MEMORY_CALL(svc, addr, src, size) ((void)0)
+#endif
 
 extern int (*kernel_rb_io_enter)(void *kthread, const char *what);
 extern void (*kernel_rb_io_leave)(int token);
@@ -1209,7 +1258,7 @@ static _Noreturn void exit_thread(KThread *t) {
         if (trace) fprintf(stderr, "[rb-io] guest thread %u ends (entry %#llx)\n", (unsigned)t->id, (unsigned long long)t->entry);
     }
     sleep_thread_cleanup();
-    EnterCriticalSection(&klock);
+    klock_enter();
     t->exited = 1;
     objects[index_of(t->handle)].signaled = 1;
     notify(&objects[index_of(t->handle)]);
@@ -1223,6 +1272,11 @@ static _Noreturn void exit_thread(KThread *t) {
 }
 
 static DWORD WINAPI thread_main(LPVOID param) {
+#ifdef SSBU_PS5_SIGNAL_STACK
+    extern void *rt_guest_signal_stack_install(void);
+    extern void rt_guest_signal_stack_release(void *);
+    void *signal_stack = rt_guest_signal_stack_install();
+#endif
     KThread *t = param;
     char where[96];
     WCHAR desc[128];   /* for the profiler and debuggers */
@@ -1238,7 +1292,15 @@ static DWORD WINAPI thread_main(LPVOID param) {
 #ifndef _WIN32
     jmp_buf out;
     exit_point = &out;
-    if (RT_SETJMP(out)) return 0;
+    if (RT_SETJMP(out)) {
+#ifdef SSBU_PS5_SIGNAL_STACK
+        rt_guest_signal_stack_release(signal_stack);
+#endif
+        return 0;
+    }
+#endif
+#ifdef __ORBIS__
+    rt_cpu_current = t->cpu;
 #endif
     rt_call(t->cpu, t->entry);
     exit_thread(t);
@@ -1247,7 +1309,7 @@ static DWORD WINAPI thread_main(LPVOID param) {
 Cpu *kernel_main_thread(u32 *handle) {
     u64 top = STACK_BASE + STACK_SIZE - 0x10000;
     commit(top - MAIN_STACK, MAIN_STACK, "the main stack");
-    EnterCriticalSection(&klock);
+    klock_enter();
     kernel_add_region(top - MAIN_STACK, MAIN_STACK, GM_STACK, 3);
     KThread *t = new_thread(0, 0, top, 44, 0);
     t->started = 1;
@@ -1255,6 +1317,9 @@ Cpu *kernel_main_thread(u32 *handle) {
     LeaveCriticalSection(&klock);
     if (host_priorities) follow_priority(t);
     *handle = t->handle;
+#ifdef __ORBIS__
+    rt_cpu_current = t->cpu;
+#endif
     return t->cpu;
 }
 
@@ -1468,7 +1533,7 @@ static void system_call(Cpu *c, u32 n) {
         if ((i64)x[0] > 0) {
             if (rb_switch > 0) {   /* (rollback: a kwait nothing wakes but a hold, so a hold can park it) */
                 u64 deadline = now_ns() + x[0];
-                EnterCriticalSection(&klock);
+                klock_enter();
                 while (kwait(me, deadline)) {}
                 LeaveCriticalSection(&klock);
             } else sleep_ns(x[0]);
@@ -1513,10 +1578,11 @@ static void system_call(Cpu *c, u32 n) {
     }
     }
 
-    EnterCriticalSection(&klock);
+    klock_enter();
     switch (n) {
     case 0x01: {   /* SetHeapSize(size) -> address */
         u64 size = x[1];
+        NOTE_MEMORY_CALL(0x01, HEAP_BASE, 0, size);
         if (size > HEAP_LIMIT) { x[0] = R_OUT_OF_MEMORY; break; }
         if (size > heap_size) commit(HEAP_BASE + heap_size, size - heap_size, "the heap");
         if (heap_size) unmap_range(HEAP_BASE, heap_size);
@@ -1528,6 +1594,7 @@ static void system_call(Cpu *c, u32 n) {
     case 0x02: case 0x03: x[0] = R_OK; break;            /* SetMemoryPermission / SetMemoryAttribute */
     case 0x04: {   /* MapMemory(dst, src, size): the pages appear at dst; here, as a copy (see "memory mappings") */
         u32 i = 0;
+        NOTE_MEMORY_CALL(0x04, x[0], x[1], x[2]);
         while (i < 1024 && maps[i].size) i++;
         if (i == 1024) rt_fatal("kernel: too many memory mappings");
         commit(x[0], x[2], "a memory mapping");
@@ -1544,6 +1611,7 @@ static void system_call(Cpu *c, u32 n) {
         break;
     }
     case 0x05: {   /* UnmapMemory(dst, src, size) */
+        NOTE_MEMORY_CALL(0x05, x[0], x[1], x[2]);
         for (u32 i = 0; i < 1024; i++)
             if (maps[i].size && maps[i].dst == x[0]) {
                 unguard_source(i);
@@ -1678,6 +1746,7 @@ static void system_call(Cpu *c, u32 n) {
         break;
     }
     case 0x2C:     /* MapPhysicalMemory(address, size): back part of the alias area with memory */
+        NOTE_MEMORY_CALL(0x2C, x[0], 0, x[1]);
         commit(x[0], x[1], "physical memory");
         dcd_st_maps++; dcd_st_map_pages += (long long)(x[1] >> 12);
         dcd_taken(x[0], x[1]);   /* (SSBU_RB_DCDEFER: pages given back and kept committed are zeros again, as a fresh commit) */
@@ -1685,6 +1754,7 @@ static void system_call(Cpu *c, u32 n) {
         x[0] = R_OK;
         break;
     case 0x2D: {   /* UnmapPhysicalMemory(address, size) */
+        NOTE_MEMORY_CALL(0x2D, x[0], 0, x[1]);
         int kept = dcd_keep(x[0], x[1]);   /* (SSBU_RB_DCDEFER: in a rollback fight, left committed until it ends) */
         dcd_st_unmaps++; dcd_st_unmap_pages += (long long)(x[1] >> 12);
         gpu_memory_unmapping(x[0], x[1]);   /* (queued GPU work and the renderer may read it) */
@@ -1724,7 +1794,7 @@ void kernel_rb_nap(void *kthread, u32 ms) {
     KThread *me = kthread;
     if (!me) { Sleep(ms); return; }
     u64 deadline = now_ns() + (u64)ms * 1000000ull;
-    EnterCriticalSection(&klock);
+    klock_enter();
     while (kwait(me, deadline)) {}
     LeaveCriticalSection(&klock);
 }
@@ -1777,14 +1847,14 @@ void kernel_thread_states(void (*line)(const char *text)) {
 /* (diagnostic) The region holding guest address a: its state, base and size; -1 none. */
 int kernel_rb_region_at(u64 a, u64 *base, u64 *size) {
     int s = -1;
-    EnterCriticalSection(&klock);
+    klock_enter();
     for (u32 i = 0; i < region_count; i++) if (a >= regions[i].base && a < regions[i].base + regions[i].size) { s = (int)regions[i].state; *base = regions[i].base; *size = regions[i].size; break; }
     LeaveCriticalSection(&klock);
     return s;
 }
 u32 kernel_rb_regions(u64 (*out)[2], u32 max) {
     u32 n = 0;
-    EnterCriticalSection(&klock);
+    klock_enter();
     for (u32 i = 0; i < region_count; i++) {
         u32 s = regions[i].state;
         if (s == GM_FREE || s == GM_CODE || s == 6 /* shared */ || s == GM_INACCESSIBLE) continue;
@@ -1828,7 +1898,7 @@ u32 kernel_rb_list(const void *self, void **kthread, u64 *id, u64 *entry, unsign
 /* (rollback build, M2) Wakes every guest thread from kwait, for a hold (rb_hold already set). */
 void (*kernel_rb_wake_hook)(void);
 void kernel_rb_wake_all(void) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     for (u32 i = 0; i < nthreads; i++) if (threads[i]) WakeConditionVariable(&threads[i]->woken);
     LeaveCriticalSection(&klock);
     if (kernel_rb_wake_hook) kernel_rb_wake_hook();   /* (hle_net.c: the threads in its own waits) */
@@ -1883,7 +1953,7 @@ int kernel_rb_strict(void) {
 void *kernel_rb_save(void) {
     KSnap *s = malloc(sizeof *s);
     if (!s) return NULL;
-    EnterCriticalSection(&klock);
+    klock_enter();
     s->nthreads = nthreads; s->region_count = region_count;
     for (u32 i = 0; i < nthreads; i++) { s->ptr[i] = threads[i]; s->th[i] = *threads[i]; s->cpu[i] = *threads[i]->cpu; s->waitkey[i] = rb_wait_key(threads[i]); }
     memcpy(s->objects, objects, sizeof objects);
@@ -1908,7 +1978,7 @@ const char *kernel_rb_check(const void *p) {
     for (u32 i = 0; i < nthreads; i++) if (s->ptr[i] != threads[i]) return "the guest threads differ from the save";
     if (kernel_rb_strict()) {
         const char *why = NULL;
-        EnterCriticalSection(&klock);
+        klock_enter();
         for (u32 i = 0; i < nthreads && !why; i++) {
             const KThread *t = threads[i];
             if (t->started && !t->exited && (t->wait != s->th[i].wait || rb_wait_key(t) != s->waitkey[i]))
@@ -1922,7 +1992,7 @@ const char *kernel_rb_check(const void *p) {
 
 void kernel_rb_load(const void *p) {
     const KSnap *s = p;
-    EnterCriticalSection(&klock);
+    klock_enter();
     for (u32 i = 0; i < nthreads; i++) {
         KThread *t = threads[i];
         HANDLE host = t->host;
@@ -1979,7 +2049,7 @@ static int rb_sig_queue_bad(const KObject *o) {
 /* (hle_rb_state.c finish_load: every thread's stack and the main thread's are the save's again) The signals that came
  * during the load wake their waiters now. */
 void kernel_rb_load_done(void) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     if (!rb_sig_window) { LeaveCriticalSection(&klock); return; }
     rb_sig_window = 0;
     if (rb_sig_n <= 32) {
@@ -1997,7 +2067,7 @@ void kernel_rb_load_done(void) {
 }
 
 void kernel_dump_threads(void) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     for (u32 i = 1; i < 4096; i++) {
         KThread *t = objects[i].type == OBJ_THREAD ? objects[i].thread : NULL;
         if (!t || !t->started || t->exited || !t->host) continue;
@@ -2007,8 +2077,36 @@ void kernel_dump_threads(void) {
     LeaveCriticalSection(&klock);
 }
 
+#ifdef __ORBIS__
+/* The PS4's freeze report: every guest thread's stack (runtime/ps4/profile.c). Read without the
+ * kernel's lock when another thread holds it - a frozen game may - since threads are never freed. */
+void kernel_thread_stacks(void (*line)(const char *text)) {
+    char text[160];
+    if (!nthreads) return;   /* (a stop before the kernel started: its lock not made yet) */
+    int locked = TryEnterCriticalSection(&klock);
+    if (!locked) {
+        DWORD owner = kernel_lock_owner();
+        snprintf(text, sizeof text, "  (the kernel's lock is held by thread %lu: read without it)\n", (unsigned long)owner);
+        line(text);
+        if (owner && owner == klock_pt_tid) {
+            snprintf(text, sizeof text, "  the kernel's lock holder (host thread %lu):\n", (unsigned long)owner);
+            line(text);
+            rt_backtrace_pthread_lines(klock_pt, 24, line);
+        }
+    }
+    for (u32 i = 1; i < 4096; i++) {
+        KThread *t = objects[i].type == OBJ_THREAD ? objects[i].thread : NULL;
+        if (!t || !t->started || t->exited || !t->host) continue;
+        snprintf(text, sizeof text, "  guest thread %llu (host thread %lu, priority %d):\n", t->id, (unsigned long)GetThreadId(t->host), t->priority);
+        line(text);
+        rt_backtrace_thread_lines(t->host, 16, line);
+    }
+    if (locked) LeaveCriticalSection(&klock);
+}
+#endif
+
 u32 kernel_new_session(void *session) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 h = new_handle(OBJ_SESSION, NULL);
     objects[index_of(h)].session = session;
     LeaveCriticalSection(&klock);
@@ -2023,14 +2121,14 @@ void *kernel_session_of(u32 handle) {
 /* A handle native code gives the guest once more (an IPC copy handle, ipc.c): on the console a
  * handle of its own, so one more CloseHandle to come. */
 void kernel_copy_handle(u32 handle) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 k = slot_of(handle);
     if (k) objects[k].refs++;
     LeaveCriticalSection(&klock);
 }
 
 u32 kernel_create_event(void) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 h = new_handle(OBJ_EVENT, NULL);
     LeaveCriticalSection(&klock);
     return h;
@@ -2039,7 +2137,7 @@ u32 kernel_create_event(void) {
 /* (an event the guest has closed: nothing, as one it was handed and closed - rt_attach_system_event's
  * - names nothing any more) */
 void kernel_signal_event(u32 handle) {
-    EnterCriticalSection(&klock);
+    klock_enter();
     u32 k = slot_of(handle);
     if (k && objects[k].type == OBJ_EVENT) { objects[k].signaled = 1; notify(&objects[k]); }
     LeaveCriticalSection(&klock);

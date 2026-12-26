@@ -24,9 +24,28 @@ char rt_romfs_warning[320];   /* (hle_fs.c fills it: unconfirmed game data, for 
 /* rt_cpu_needs: what this file was compiled for, which cpu_check.c checks the processor for first */
 #define RT_CPU_DEFINE_NEEDS
 #include "cpu_check.h"
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+#include <ps5platform/heap.h>
+#include <ps5platform/kernel.h>
+unsigned long long rt_ps4_mapped_bytes(void);
+unsigned long long rt_ps4_failed_maps(void);
+static void sample_title_heap(void) {
+    struct ps5_heap_stats s;
+    ps5_heap_stats(&s);
+    size_t flexible = 0, direct = 0;
+    int64_t start = 0;
+    int flex_rc = sceKernelAvailableFlexibleMemorySize(&flexible);
+    int direct_rc = sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0, &start, &direct);
+    fprintf(stderr, "[memory] guest_mapped=%llu failed_maps=%llu flexible_available=%zu rc=%d direct_extent=%zu rc=%d\n",
+            rt_ps4_mapped_bytes(), rt_ps4_failed_maps(), flexible, flex_rc, direct, direct_rc);
+    fprintf(stderr, "[heap] mapped_bytes=%zu in_use_bytes=%zu peak_bytes=%zu segments=%u\n",
+            s.mapped_bytes, s.in_use_bytes, s.peak_bytes, s.segments);
+}
+#endif
 #ifdef _WIN32
 #include <dbghelp.h>
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -66,8 +85,57 @@ static u16 slot_module[SLOT_COUNT];
 #define MAX_CLONES 32
 static struct Clone { char name[64]; u64 base, image_size, text_size; GuestFn **code, **odd; } clones[MAX_CLONES];
 static u32 clone_count;
+static FILE *nro_trace;
+static unsigned char nro_first_dispatch[MAX_MODULES];
+
+void rt_nro_event(const char *event, const char *id, const char *name, u64 base) {
+    static SRWLOCK trace_lock = SRWLOCK_INIT;
+    static unsigned long long sequence;
+    if (!nro_trace) return;
+    AcquireSRWLockExclusive(&trace_lock);
+    fprintf(nro_trace, "%llu\t%lu\t%s\t%s\t%s\t%llx\n", ++sequence,
+            (unsigned long)GetCurrentThreadId(), event, id ? id : "", name ? name : "", (unsigned long long)base);   /* (no id: a module asked for by name) */
+    fflush(nro_trace);
+    ReleaseSRWLockExclusive(&trace_lock);
+}
 static struct Native { GuestFn *fn; const char *name; } natives[8192];
 static u32 native_count;
+#ifdef SSBU_TRACE_MATCH_INPUT
+#include "debug_profile.h"
+static unsigned char match_seen[8192];
+static u64 match_deadline;
+
+void rt_trace_match_start(void) {
+    const char *timing = getenv("SSBU_TIMING_ONLY");
+    int timing_only = timing && atoi(timing) == 1;
+    __atomic_store_n(&match_deadline, timing_only ? 0 : GetTickCount64() + 3000, __ATOMIC_RELEASE);
+    profile_start(timing_only ? 180.0 : 1.5);
+}
+
+int rt_match_trace_active(void) {
+    u64 deadline = __atomic_load_n(&match_deadline, __ATOMIC_ACQUIRE);
+    return deadline && GetTickCount64() <= deadline;
+}
+
+void rt_trace_hle_entry(const char *name, unsigned *sample) {
+    u64 deadline = __atomic_load_n(&match_deadline, __ATOMIC_ACQUIRE);
+    if (!deadline) return;
+    u64 now = GetTickCount64();
+    if (now > deadline) return;
+    unsigned bucket = 1u + (unsigned)(3000 - (deadline - now)) / 100;
+    if (__atomic_load_n(sample, __ATOMIC_RELAXED) < bucket &&
+        __atomic_exchange_n(sample, bucket, __ATOMIC_RELAXED) < bucket)
+        rt_nro_event("game-service-entry", "", name, now);
+}
+
+static void trace_match_service(u32 slot) {
+    u64 deadline = __atomic_load_n(&match_deadline, __ATOMIC_ACQUIRE);
+    if (!deadline || __atomic_load_n(&match_seen[slot], __ATOMIC_RELAXED)) return;
+    u64 now = GetTickCount64();
+    if (now <= deadline && !__atomic_exchange_n(&match_seen[slot], 1, __ATOMIC_RELAXED))
+        rt_nro_event("match-service", "", natives[slot].name, now);
+}
+#endif
 static __declspec(thread) u32 last_native;        /* which native slot the current thread just looked up */
 static const char *phase = "start-up";
 int rt_trace;
@@ -1408,8 +1476,51 @@ static LONG WINAPI last_chance_unhandled(EXCEPTION_POINTERS *e) {   /* (nothing 
 
 int rt_ww_fault(void *address);        /* (linux/win32.c; macos/memory.c) a write the protecting write watch takes */
 void rt_thread_signal_stack(void);
+#ifdef SSBU_PS5_SIGNAL_STACK
+/* Guest calls use demand-paged host stacks. Keep signal delivery on already
+ * backed storage even when the next guest stack page has yet to be touched. */
+void *rt_guest_signal_stack_install(void) {
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) {
+        perror("query guest signal stack");
+        return NULL;
+    }
+    if (!(current.ss_flags & SS_DISABLE)) return NULL;
+    size_t size = 256u << 10;
+    unsigned char *area = malloc(size);
+    if (!area) { perror("allocate guest signal stack"); return NULL; }
+    for (size_t off = 0; off < size; off += 4096) ((volatile unsigned char *)area)[off] = 0;
+    stack_t alternate = {0};
+    alternate.ss_sp = area;
+    alternate.ss_size = size;
+    if (sigaltstack(&alternate, NULL) != 0) {
+        perror("install guest signal stack"); free(area); return NULL;
+    }
+    static unsigned installed;
+    if (__atomic_fetch_add(&installed, 1, __ATOMIC_RELAXED) == 0)
+        fprintf(stderr, "[threads] installed alternate stack on a thread with no signal stack\n");
+    return area;
+}
+
+void rt_guest_signal_stack_release(void *owned) {
+    if (!owned) return;
+    stack_t disabled = {0};
+    disabled.ss_flags = SS_DISABLE;
+    if (sigaltstack(&disabled, NULL) == 0) free(owned);
+}
+#endif
+#ifdef __ORBIS__
+extern __thread Cpu *rt_cpu_current;              /* (kernel.c: the guest thread's state) */
+extern char __text_start[], __eh_frame_start[];   /* (the OpenOrbis link.x: the eboot's code, its read-only data after it) */
+#endif
 
 static void host_frame(const char *indent, void *pc) {   /* "[module +offset]" */
+#ifdef __ORBIS__   /* (the eboot has no dladdr: its ELF address, for llvm-symbolizer --obj=<the build's .elf>) */
+    if ((u64)pc - (u64)__text_start < (u64)(__eh_frame_start - __text_start)) {
+        out("%s[eboot elf %#llx]\n", indent, (u64)pc - (u64)__text_start);
+        return;
+    }
+#endif
     Dl_info di;
     if (dladdr(pc, &di) && di.dli_fname) {
         const char *base = strrchr(di.dli_fname, '/');
@@ -1458,42 +1569,222 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
 }
 #else
 /* Another thread's frames: it is interrupted and records its own stack. */
+#ifdef __ORBIS__
+#define SIG_BACKTRACE SIGUSR2
+#else
 #define SIG_BACKTRACE (SIGRTMIN + 2)
+#endif
 static void *bt_frames[96];
 static volatile int bt_count;
 static sem_t bt_done;
+#ifdef __ORBIS__
+static u64 bt_guest[32];
+static volatile int bt_guest_count;
+
+/* The guest's own frame records ({x29, x30} on its stack, x29 pointing at them: the recompiled
+ * code keeps them as the game's does), from the x29 and x30 its code last stored in its state -
+ * stored before every call, so in a leaf function they are its caller's. Return addresses,
+ * innermost first; nothing of the host's frames needed. */
+static int guest_walk(const Cpu *c, u64 *ras, int max) {
+    int n = 0;
+    if (!c || max <= 0) return 0;
+    if (c->x[30]) ras[n++] = c->x[30];
+    for (u64 fp = c->x[29]; n < max && fp && !(fp & 7) && rt_readable(G2H(fp), 16);) {
+        u64 next = ld64(fp), ra = ld64(fp + 8);
+        if (!ra) break;
+        ras[n++] = ra;
+        if (next <= fp || next - fp > (64ull << 20)) break;
+        fp = next;
+    }
+    return n;
+}
+#endif
 
 static void on_backtrace_signal(int sig, siginfo_t *si, void *uc) {
     (void)sig; (void)si; (void)uc;
     int saved = errno;
+#ifdef __ORBIS__   /* (from the interrupted context: _Unwind_Backtrace stops at the signal frame here) */
+    const mcontext_t *m = &((const ucontext_t *)uc)->uc_mcontext;
+    bt_count = rt_frame_walk((u64)m->mc_rip, 0, (u64)m->mc_rbp, bt_frames, 96);
+    bt_guest_count = guest_walk(rt_cpu_current, bt_guest, 32);
+#else
     bt_count = backtrace(bt_frames, 96);
+#endif
     sem_post(&bt_done);
     errno = saved;
 }
 
-void rt_backtrace_thread(HANDLE thread, int max_frames) {
+static void line_to_stderr(const char *text) { fputs(text, stderr); }
+
+void rt_backtrace_thread(HANDLE thread, int max_frames) { rt_backtrace_thread_lines(thread, max_frames, line_to_stderr); }
+
+/* (a line at a time: the PS4's freeze reports, kernel.c's kernel_thread_stacks; with
+ * rt_bt_host_lines also the host's frames, as eboot ELF addresses) */
+int rt_bt_host_lines;
+#ifdef __ORBIS__
+static __thread int bt_by_pthread;   /* (rt_backtrace_pthread_lines: the target is bt_pthread) */
+static __thread pthread_t bt_pthread;
+void rt_backtrace_pthread_lines(pthread_t thread, int max_frames, void (*line)(const char *text)) {
+    bt_by_pthread = 1;
+    bt_pthread = thread;
+    rt_backtrace_thread_lines(NULL, max_frames, line);
+    bt_by_pthread = 0;
+}
+#endif
+
+void rt_backtrace_thread_lines(HANDLE thread, int max_frames, void (*line)(const char *text)) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __ORBIS__
+    pid_t tid = bt_by_pthread ? 1 : rt_thread_tid(thread);
+    pthread_t target = bt_by_pthread ? bt_pthread : (tid ? rt_thread_pthread(thread) : 0);
+#else
     pid_t tid = rt_thread_tid(thread);
+#endif
     if (!tid) return;
     pthread_mutex_lock(&lock);
     while (sem_trywait(&bt_done) == 0) {}   /* (an answer that came after its wait gave up) */
     bt_count = 0;
+#ifdef __ORBIS__
+    bt_guest_count = 0;
+#endif
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_nsec += 250000000L;
     if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+#ifdef __ORBIS__
+    if (pthread_kill(target, SIG_BACKTRACE) == 0 && sem_timedwait(&bt_done, &until) == 0) {
+#else
     if (syscall(SYS_tgkill, getpid(), tid, SIG_BACKTRACE) == 0 && sem_timedwait(&bt_done, &until) == 0) {
+#endif
         static int host_frames = -1;
         if (host_frames < 0) host_frames = getenv("SSBU_HOST_FRAMES") != NULL;
-        char name[96];
-        for (int i = 2, shown = 0; i < bt_count && shown < max_frames; i++) {   /* (past the handler and the signal frame) */
-            u64 guest = guest_of_frame((u64)bt_frames[i], i == 2);   /* (bt_frames[2]: where the signal stopped it) */
-            if (!guest) { if (host_frames) host_frame("      ", bt_frames[i]); continue; }
-            fprintf(stderr, "      %s\n", rt_describe(guest, name, sizeof name));
+        char name[96], text[200];
+#ifdef __ORBIS__
+        int first = 0;   /* (the walk starts at the interrupted code) */
+#else
+        int first = 2;   /* (past the handler and the signal frame) */
+#endif
+        for (int i = first, shown = 0; i < bt_count && shown < max_frames; i++) {
+            u64 guest = guest_of_frame((u64)bt_frames[i], i == first);   /* (bt_frames[first]: where the signal stopped it) */
+            if (!guest) {
+                if (host_frames) host_frame("      ", bt_frames[i]);
+#ifdef __ORBIS__
+                else if (rt_bt_host_lines && shown < max_frames) {
+                    u64 pc = (u64)bt_frames[i];
+                    if (pc - (u64)__text_start < (u64)(__eh_frame_start - __text_start)) snprintf(text, sizeof text, "      [eboot elf %#llx]\n", pc - (u64)__text_start);
+                    else snprintf(text, sizeof text, "      [%#llx]\n", pc);
+                    line(text);
+                    shown++;
+                }
+#endif
+                continue;
+            }
+            snprintf(text, sizeof text, "      %s\n", rt_describe(guest, name, sizeof name));
+            line(text);
             shown++;
         }
+#ifdef __ORBIS__
+        for (int i = 0; i < bt_guest_count && i < max_frames; i += 4) {   /* (the guest's frame records: its calls) */
+            size_t len = (size_t)snprintf(text, sizeof text, "      %s", i ? "  " : "return addresses:");
+            for (int k = i; k < i + 4 && k < bt_guest_count && k < max_frames && len < sizeof text; k++)
+                len += (size_t)snprintf(text + len, sizeof text - len, " %s", rt_describe(bt_guest[k], name, sizeof name));
+            if (len > sizeof text - 2) len = sizeof text - 2;
+            text[len] = '\n';
+            text[len + 1] = 0;
+            line(text);
+        }
+#endif
     }
     pthread_mutex_unlock(&lock);
+}
+#endif
+
+#ifdef __ORBIS__
+/* 32 bytes at v (rounded down to 16), when it points at memory that can be read and is not the
+ * eboot's code or constants - once each, 24 at most. */
+static void dump_at(u64 v, u64 *seen, int *nseen) {
+    u64 at = v & ~15ull;
+    if (v < 0x10000 || *nseen >= 24 || v - (u64)__text_start < (u64)(__eh_frame_start - __text_start)) return;
+    for (int i = 0; i < *nseen; i++) if (seen[i] == at) return;
+    if (!rt_readable((const void *)(uintptr_t)at, 32)) return;
+    seen[(*nseen)++] = at;
+    const u8 *b = (const u8 *)(uintptr_t)at;
+    char hex[128];
+    size_t len = 0;
+    for (int i = 0; i < 32; i++) len += (size_t)snprintf(hex + len, sizeof hex - len, i % 8 == 7 && i < 31 ? "%02x  " : "%02x ", b[i]);
+    out("  %016llx: %s\n", at, hex);
+}
+
+/* The guest's registers as its code last stored them (stored before every call: in a function
+ * that called abort, its values at that call) and its own frame records. */
+static void guest_state(const Cpu *c) {
+    char name[96];
+    out("guest registers (as its code last stored them):\n");
+    for (int i = 0; i < 31; i += 4) {
+        char text[160];
+        size_t len = 0;
+        for (int k = i; k < i + 4 && k < 31; k++) len += (size_t)snprintf(text + len, sizeof text - len, "  x%-2d %016llx", k, c->x[k]);
+        out("%s\n", text);
+    }
+    out("  sp  %016llx\n", c->sp);
+    u64 ras[32];
+    int n = guest_walk(c, ras, 32);
+    out("guest frame records (return addresses, innermost first):\n");
+    for (int i = 0; i < n; i++) out("  %s\n", rt_describe(ras[i], name, sizeof name));
+}
+
+/* What a stop (rt_fatal: a guest abort, an svcBreak) leaves for the PS4's reports besides its frames:
+ * the guest's registers and frame records, its stack (its callers' saved registers among it), the
+ * memory the registers point at, the kernel's last memory calls, and every guest thread's stack. */
+static void stopped_details(void) {
+    const Cpu *c = rt_cpu_current;
+    if (c) {
+        guest_state(c);
+        out("guest stack from sp:\n");
+        u64 base = c->sp & ~15ull;
+        for (u64 at = base; at < base + 0x200 && rt_readable(G2H(at), 32); at += 32)
+            out("  +%03llx  %016llx %016llx %016llx %016llx\n", at - base, ld64(at), ld64(at + 8), ld64(at + 16), ld64(at + 24));
+        out("memory the guest registers point at:\n");
+        u64 seen[24];
+        int nseen = 0;
+        for (int i = 0; i < 31; i++) dump_at(c->x[i], seen, &nseen);
+    }
+    kernel_memory_calls(out_line);
+    out("every guest thread:\n");
+    kernel_thread_stacks(out_line);
+}
+
+/* What else a fault leaves for the PS4's reports (no debugger, no core dump to read): the host
+ * registers; the guest's as its code last stored them, and its own frame records; the faulting
+ * frame's stack, its callers' saved registers among it; and the memory those values point at. */
+static void fault_details(const ucontext_t *uc) {
+    const mcontext_t *m = &uc->uc_mcontext;
+    static const char *const names[16] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+                                          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    const u64 regs[16] = {(u64)m->mc_rax, (u64)m->mc_rbx, (u64)m->mc_rcx, (u64)m->mc_rdx, (u64)m->mc_rsi, (u64)m->mc_rdi,
+                          (u64)m->mc_rbp, (u64)m->mc_rsp, (u64)m->mc_r8, (u64)m->mc_r9, (u64)m->mc_r10, (u64)m->mc_r11,
+                          (u64)m->mc_r12, (u64)m->mc_r13, (u64)m->mc_r14, (u64)m->mc_r15};
+    out("host registers (the eboot's code at %p: an address minus that is its ELF address):\n", (void *)__text_start);
+    for (int i = 0; i < 16; i += 4)
+        out("  %-3s %016llx  %-3s %016llx  %-3s %016llx  %-3s %016llx\n", names[i], regs[i], names[i + 1], regs[i + 1],
+            names[i + 2], regs[i + 2], names[i + 3], regs[i + 3]);
+    const Cpu *c = rt_cpu_current;
+    if (c) guest_state(c);
+    kernel_memory_calls(out_line);
+    out("host stack from rsp:\n");
+    u64 words[64], base = (u64)m->mc_rsp & ~7ull;
+    int nwords = 0;
+    for (u64 at = base; nwords < 64 && rt_readable((const void *)(uintptr_t)at, 32); at += 32) {
+        const u64 *w = (const u64 *)(uintptr_t)at;
+        out("  +%03llx  %016llx %016llx %016llx %016llx\n", at - base, w[0], w[1], w[2], w[3]);
+        for (int k = 0; k < 4; k++) words[nwords++] = w[k];
+    }
+    out("memory those point at (not the host stack's own, shown above):\n");
+    u64 seen[24];
+    int nseen = 0;
+    for (int i = 0; i < 16; i++) if (regs[i] - base >= (1ull << 20)) dump_at(regs[i], seen, &nseen);
+    for (int i = 0; i < nwords; i++) if (words[i] - base >= (1ull << 20)) dump_at(words[i], seen, &nseen);
+    if (c) for (int i = 0; i < 31; i++) dump_at(c->x[i], seen, &nseen);
 }
 #endif
 
@@ -1503,6 +1794,228 @@ void rt_backtrace_thread(HANDLE thread, int max_frames) {
  * (ESR: a data abort, with WnR); the address it touched is the host's, the guest's RT_MEMBASE
  * below it. Nothing here touches a thread-local: Mach-O's first use of one on a thread
  * allocates. */
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+/* HITCH54A: the log's disk writes on a thread of their own, so a slow disk stops nobody who prints. The link sends
+ * every print of the program and its libraries here (--wrap= fprintf vfprintf printf vprintf fputs fputc putc puts
+ * putchar fwrite perror); one to stdout or stderr is copied into a ring, any other goes on. Without those wraps, or
+ * with PS5_NO_HITCH54A, the log is written as before. */
+enum { LOG54_RING = 1 << 20 };   /* (part of the program's load size; a whole session's log is under 1 MB. Full: lines are dropped and counted) */
+static char log54_ring[LOG54_RING];
+static u64 log54_in, log54_out, log54_dropped;   /* bytes; in: under the lock, out: the writer's */
+static pthread_t log54_owner, log54_thread;
+static int log54_disk = -1, log54_ended, log54_done, log54_active;
+
+/* (weak: absent when the link was not given the wraps) */
+__attribute__((weak)) int __real_vfprintf(FILE *, const char *, va_list);
+__attribute__((weak)) int __real_fputs(const char *, FILE *);
+__attribute__((weak)) int __real_fputc(int, FILE *);
+__attribute__((weak)) size_t __real_fwrite(const void *, size_t, size_t, FILE *);
+
+/* 0: not had in a second (its owner is stopped), or this thread has it already (a signal came inside) */
+static int log54_lock(void) {
+    pthread_t me = pthread_self();
+    if (__atomic_load_n(&log54_owner, __ATOMIC_RELAXED) == me) return 0;
+    for (int i = 0; i < 20000; i++) {
+        pthread_t none = 0;
+        if (__atomic_compare_exchange_n(&log54_owner, &none, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+        if (i > 200) usleep(50); else __builtin_ia32_pause();
+    }
+    return 0;
+}
+static void log54_unlock(void) { __atomic_store_n(&log54_owner, (pthread_t)0, __ATOMIC_RELEASE); }
+
+static int log54_takes(FILE *f) { return __atomic_load_n(&log54_active, __ATOMIC_ACQUIRE) && (f == stderr || f == stdout); }
+
+/* All of it or none, so that lines stay whole. 0: the log has gone back to its stream. */
+static int log54_put(const char *text, size_t n) {
+    int saved = errno, taken = 1;
+    if (!n) return 1;
+    for (size_t i = 0; i < n; i += 4096) (void)*(volatile const char *)(text + i);   /* (a page not there yet faults here, not under the lock) */
+    (void)*(volatile const char *)(text + n - 1);
+    if (!log54_lock()) __atomic_add_fetch(&log54_dropped, n, __ATOMIC_RELAXED);
+    else {
+        u64 in = log54_in;
+        if (!__atomic_load_n(&log54_active, __ATOMIC_RELAXED)) taken = 0;
+        else if (n > LOG54_RING - (in - __atomic_load_n(&log54_out, __ATOMIC_ACQUIRE))) __atomic_add_fetch(&log54_dropped, n, __ATOMIC_RELAXED);
+        else {
+            size_t at = (size_t)(in % LOG54_RING), first = LOG54_RING - at;
+            if (first > n) first = n;
+            memcpy(log54_ring + at, text, first);
+            memcpy(log54_ring, text + first, n - first);
+            __atomic_store_n(&log54_in, in + n, __ATOMIC_RELEASE);
+        }
+        log54_unlock();
+    }
+    errno = saved;
+    return taken;
+}
+
+int __wrap_vfprintf(FILE *f, const char *fmt, va_list ap) {
+    if (!log54_takes(f)) return __real_vfprintf(f, fmt, ap);
+    char small[1024], *text = small;   /* (a crash report's pieces fit: no heap then) */
+    va_list again;
+    va_copy(again, ap);
+    int n = vsnprintf(small, sizeof small, fmt, ap), have = n;
+    if (n >= (int)sizeof small) {
+        text = malloc((size_t)n + 1);
+        if (text) vsnprintf(text, (size_t)n + 1, fmt, again);
+        else { text = small; have = (int)sizeof small - 1; }
+    }
+    va_end(again);
+    if (n > 0 && !log54_put(text, (size_t)have)) (void)__real_fwrite(text, 1, (size_t)have, f);
+    if (text != small) free(text);
+    return n;
+}
+int __wrap_fprintf(FILE *f, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = __wrap_vfprintf(f, fmt, ap);
+    va_end(ap);
+    return n;
+}
+int __wrap_vprintf(const char *fmt, va_list ap) { return __wrap_vfprintf(stdout, fmt, ap); }
+int __wrap_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = __wrap_vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return n;
+}
+size_t __wrap_fwrite(const void *p, size_t size, size_t count, FILE *f) {
+    if (!log54_takes(f) || !log54_put(p, size * count)) return __real_fwrite(p, size, count, f);
+    return size ? count : 0;
+}
+int __wrap_fputs(const char *text, FILE *f) {
+    if (!log54_takes(f) || !log54_put(text, strlen(text))) return __real_fputs(text, f);
+    return 1;
+}
+int __wrap_fputc(int c, FILE *f) {
+    char one = (char)c;
+    if (!log54_takes(f) || !log54_put(&one, 1)) return __real_fputc(c, f);
+    return (unsigned char)c;
+}
+int __wrap_putc(int c, FILE *f) { return __wrap_fputc(c, f); }
+int __wrap_putchar(int c) { return __wrap_fputc(c, stdout); }
+int __wrap_puts(const char *text) { return __wrap_fprintf(stdout, "%s\n", text); }
+void __wrap_perror(const char *what) {
+    int e = errno;
+    __wrap_fprintf(stderr, "%s%serrno %d (%s)\n", what ? what : "", what && *what ? ": " : "", e, strerror(e));
+}
+
+/* To the writer's own descriptor, or, without one, through the stream as before (but off the threads that print). */
+static ssize_t log54_write(const char *text, size_t n) {
+    if (log54_disk >= 0) return write(log54_disk, text, n);
+    size_t put = __real_fwrite(text, 1, n, stderr);
+    return fflush(stderr) || !put ? -1 : (ssize_t)put;
+}
+
+static DWORD WINAPI log54_writer(void *unused) {
+    (void)unused;
+    u64 writes = 0, bytes = 0, slow = 0, errors = 0, worst = 0, most = 0, told = rt_now_ns(), told_slow = 0;
+    int line_end = 1, last_error = 0;
+    __atomic_store_n(&log54_thread, pthread_self(), __ATOMIC_RELEASE);
+    for (;;) {
+        int ended = __atomic_load_n(&log54_ended, __ATOMIC_ACQUIRE);
+        u64 out = log54_out, have = __atomic_load_n(&log54_in, __ATOMIC_ACQUIRE) - out;
+        if (have) {
+            if (have > most) most = have;
+            size_t at = (size_t)(out % LOG54_RING), n = LOG54_RING - at;
+            if (n > have) n = (size_t)have;
+            if (n > 65536) n = 65536;
+            u64 t0 = rt_now_ns();
+            ssize_t put = log54_write(log54_ring + at, n);
+            u64 took = rt_now_ns() - t0;
+            if (put < 0 && errno == EINTR) continue;
+            if (put <= 0) { errors++; last_error = errno; put = (ssize_t)n; }   /* (as stdio: that text is lost, the next is tried) */
+            writes++; bytes += (u64)put;
+            if (took > worst) worst = took;
+            if (took >= 50000000) slow++;
+            line_end = log54_ring[at + (size_t)put - 1] == '\n';
+            __atomic_store_n(&log54_out, out + (u64)put, __ATOMIC_RELEASE);
+        } else if (ended) break;
+        /* every 10 s, or 1 s after a slow write: what the disk did, that no one waited for */
+        u64 now = rt_now_ns();
+        if (line_end && (now - told >= 10000000000ull || (slow != told_slow && now - told >= 1000000000ull))) {
+            char text[260];
+            int n = snprintf(text, sizeof text, "[log54] writes=%llu bytes=%llu max_write_us=%llu slow_writes=%llu dropped=%llu max_queued=%llu errors=%llu last_errno=%d\n",
+                             (unsigned long long)writes, (unsigned long long)bytes, (unsigned long long)worst / 1000, (unsigned long long)slow,
+                             (unsigned long long)__atomic_load_n(&log54_dropped, __ATOMIC_RELAXED), (unsigned long long)most, (unsigned long long)errors, last_error);
+            if (n > 0) (void)!log54_write(text, (size_t)n);
+            told = now; told_slow = slow; worst = most = 0;
+        }
+        if (!ended && have < 65536) usleep(20000);   /* (lines gathered: fewer writes) */
+    }
+    __atomic_store_n(&log54_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* The end of the process, on purpose or not: prints go to the streams again, after up to 5 s for what is queued. */
+static void log54_finish(void) {
+    if (!__atomic_load_n(&log54_active, __ATOMIC_ACQUIRE)) return;
+    int locked = log54_lock(), was = __atomic_exchange_n(&log54_active, 0, __ATOMIC_ACQ_REL);
+    if (locked) log54_unlock();
+    __atomic_store_n(&log54_ended, 1, __ATOMIC_RELEASE);
+    if (!was || __atomic_load_n(&log54_thread, __ATOMIC_ACQUIRE) == pthread_self()) return;
+    for (int i = 0; i < 2500 && !__atomic_load_n(&log54_done, __ATOMIC_ACQUIRE); i++) usleep(2000);
+}
+
+static void log54_start(void) {
+    if (!__real_vfprintf || !__real_fputs || !__real_fputc || !__real_fwrite) { fprintf(stderr, "[log54] off: the link has no print wraps\n"); return; }
+    fflush(stdout);
+    fflush(stderr);
+    log54_disk = open(SSBU_GAME_DATA_DIRECTORY "/ssbu.log", O_WRONLY | O_APPEND);
+    int open_error = log54_disk < 0 ? errno : 0;
+    __atomic_store_n(&log54_active, 1, __ATOMIC_RELEASE);
+    HANDLE w = CreateThread(NULL, 0, log54_writer, NULL, 0, NULL);
+    if (!w) {
+        int e = errno;
+        /* (nothing drains the ring: what another thread put there meanwhile is written here) */
+        int locked = log54_lock();
+        __atomic_store_n(&log54_active, 0, __ATOMIC_RELEASE);
+        if (log54_in) (void)!log54_write(log54_ring, (size_t)(log54_in < LOG54_RING ? log54_in : LOG54_RING));
+        if (locked) log54_unlock();
+        fprintf(stderr, "[log54] off: thread failed (errno %d)\n", e);
+        return;
+    }
+    CloseHandle(w);
+    if (open_error) fprintf(stderr, "[log54] on: written by its own thread, through the stream (open failed, errno %d)\n", open_error);
+    else fprintf(stderr, "[log54] on: written by its own thread, through its own descriptor\n");
+}
+
+/* Record the first fatal context before stdio, unwinding, or another worker can
+ * interfere. The link-time address of on_fault anchors addresses in this app. */
+static int fault_marker_fd = -1;
+static void on_fault(int sig, siginfo_t *si, void *ucv);
+static void record_exit_path(u64 kind, int code, void *caller) {
+    if (fault_marker_fd < 0) return;
+    const u64 words[] = {2, kind, (u64)code, (u64)caller, (u64)on_fault, 0, 0};
+    (void)write(fault_marker_fd, words, sizeof words);
+}
+_Noreturn void __real_exit(int);
+_Noreturn void __real__exit(int);
+_Noreturn void __real_abort(void);
+_Noreturn void __wrap_exit(int code) {
+    record_exit_path(1, code, __builtin_return_address(0));
+    log54_finish();
+    __real_exit(code);
+}
+_Noreturn void __wrap__exit(int code) {
+    record_exit_path(2, code, __builtin_return_address(0));
+    log54_finish();
+    __real__exit(code);
+}
+_Noreturn void __wrap_abort(void) {
+    record_exit_path(3, 0, __builtin_return_address(0));
+    log54_finish();
+    __real_abort();
+}
+static void record_fatal_context(int sig, const siginfo_t *si, const ucontext_t *uc) {
+    if (fault_marker_fd < 0) return;
+    const u64 words[] = {1, (u64)sig, (u64)si->si_code, (u64)uc->uc_mcontext.mc_rip,
+                         (u64)on_fault, (u64)uc->uc_mcontext.mc_rsp, (u64)si->si_addr};
+    (void)write(fault_marker_fd, words, sizeof words);
+}
+#endif
 static void on_fault(int sig, siginfo_t *si, void *ucv) {
     ucontext_t *uc = ucv;
 #ifdef __APPLE__
@@ -1512,6 +2025,17 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     static volatile RtTid reporter;
     RtTid me = pthread_mach_thread_np(pthread_self()), none = 0;
     (void)si;
+#elif defined(__ORBIS__)
+    /* (FreeBSD's context; a protection fault may come as SIGBUS. Committed guest memory is
+     * mapped on its first touch, and the write watch's writes are noted: runtime/ps4/memory.c) */
+    int writing = (uc->uc_mcontext.mc_err & 2) != 0;
+    if ((sig == SIGSEGV || sig == SIGBUS) && rt_ps4_fault(si->si_addr, writing)) return;
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    record_fatal_context(sig, si, uc);
+#endif
+    u64 addr = (u64)si->si_addr, pc = (u64)uc->uc_mcontext.mc_rip;
+    static volatile pid_t reporter;
+    pid_t me = gettid(), none = 0;
 #else
     int writing = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
     if (sig == SIGSEGV && writing && rt_ww_fault(si->si_addr)) return;
@@ -1529,6 +2053,9 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
 #ifdef __APPLE__
     u64 sp = uc->uc_mcontext->__ss.__sp;
     int overflow = (sig == SIGSEGV || sig == SIGBUS) && addr + 65536 > sp && addr < sp + 65536;
+#elif defined(__ORBIS__)
+    u64 sp = (u64)uc->uc_mcontext.mc_rsp;
+    int overflow = (sig == SIGSEGV || sig == SIGBUS) && addr + 65536 > sp && addr < sp + 65536;
 #else
     u64 sp = (u64)uc->uc_mcontext.gregs[REG_RSP];
     int overflow = sig == SIGSEGV && addr + 65536 > sp && addr < sp + 65536;
@@ -1536,6 +2063,8 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     void *frames[64];
 #ifdef __APPLE__   /* (from the faulting context: a leaf function's caller is in the link register) */
     int n = walk_frames(pc, uc->uc_mcontext->__ss.__lr, uc->uc_mcontext->__ss.__fp, frames, 64), from = 0, from_pc = 1;
+#elif defined(__ORBIS__)   /* (from the faulting context, its pc first: _Unwind_Backtrace stops at the signal frame here) */
+    int n = rt_frame_walk(pc, 0, (u64)uc->uc_mcontext.mc_rbp, frames, 64), from = 0, from_pc = 1;
 #else
     int n = backtrace(frames, 64), from = 0, from_pc = 0;
     for (int i = 0; i < n; i++) if ((u64)frames[i] == pc) { from = i; from_pc = 1; break; }   /* (the faulting frame onwards) */
@@ -1564,12 +2093,20 @@ static void on_fault(int sig, siginfo_t *si, void *ucv) {
     for (int i = from + 1; i < n && i < from + 24; i++) host_frame("  host frame ", frames[i]);
     gfx_report_compiles(out_line);   /* (a fault in the shader compiler names the program) */
     print_frames(frames + from, n - from, from_pc);
+#ifdef __ORBIS__
+    fault_details(uc);
+#endif
     report_close(report);
     fflush(stderr);
     _exit(5);
 }
 
 static void install_signals(void) {
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    fault_marker_fd = open(SSBU_GAME_DATA_DIRECTORY "/fatal-context.bin", O_CREAT | O_TRUNC | O_WRONLY | O_APPEND, 0644);
+    /* Descriptor-open proof distinguishable from a signal or termination record. */
+    record_exit_path(0, 0, NULL);
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault;
@@ -1579,6 +2116,10 @@ static void install_signals(void) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    sigaction(SIGABRT, &sa, NULL);
+    sigaction(SIGTRAP, &sa, NULL);
+#endif
 #ifdef __APPLE__   /* (arm64's traps - brk: __builtin_trap, the C++ library's checks - and abort: Metal's validation, a C++ terminate) */
     sigaction(SIGTRAP, &sa, NULL);
     sigaction(SIGABRT, &sa, NULL);
@@ -1593,7 +2134,11 @@ static void install_signals(void) {
 #ifndef __APPLE__
     sem_init(&bt_done, 0, 0);
 #endif
+#ifdef SSBU_PS5_SIGNAL_STACK
+    (void)rt_guest_signal_stack_install(); /* main thread owns it for process lifetime */
+#else
     rt_thread_signal_stack();
+#endif
     void *warm[4];
     backtrace(warm, 4);   /* (its first call loads the unwinder: not inside a signal handler) */
 }
@@ -1610,6 +2155,9 @@ _Noreturn void rt_fatal(const char *fmt, ...) {
     out("\n*** stopped during %s: %s\n", phase, text);
     if (rt_romfs_warning[0]) out("%s\n", rt_romfs_warning);
     rt_backtrace();
+#ifdef __ORBIS__
+    stopped_details();
+#endif
     report_close(report);
     fflush(stderr);
     ExitProcess(3);
@@ -1671,6 +2219,10 @@ GuestFn *rt_lookup(u64 addr) {
                 }
             }
             if (fn) {
+                if (nro_trace && m >= BOOT_MODULES &&
+                    !__atomic_load_n(&nro_first_dispatch[m], __ATOMIC_RELAXED) &&
+                    !__atomic_exchange_n(&nro_first_dispatch[m], 1, __ATOMIC_RELAXED))
+                    rt_nro_event("first-dispatch", modules[m]->build_id, modules[m]->name, modules[m]->base);
                 lookup_cache[h].fn = fn;
                 lookup_cache[h].key = addr ^ LOOKUP_MIX(fn);
                 return fn;
@@ -1681,6 +2233,9 @@ GuestFn *rt_lookup(u64 addr) {
     u64 off = addr - NATIVE_BASE;
     if (off < (u64)__atomic_load_n(&native_count, __ATOMIC_ACQUIRE) * 16 && !(off & 15)) {
         last_native = (u32)(off >> 4);
+#ifdef SSBU_TRACE_MATCH_INPUT
+        trace_match_service(last_native);
+#endif
         return natives[off >> 4].fn;
     }
     rt_fatal("indirect call to %#llx, which is outside every module", addr);
@@ -1827,6 +2382,38 @@ int kernel_rb_switch(void);                 /* (kernel.c: SSBU_RB, rollback netp
 void rb_mem_note(u64 at, u64 size);         /* (kernel.c: memory a rollback savestate copies whole) */
 
 /* Map module m's image at its guest address and make its code reachable. */
+#ifdef SSBU_PS5
+/* Reserve the three immutable boot image locations before the heap, alias
+ * arena and symbol tables can compete for virtual address space. */
+#include <ps5platform/heap.h>
+static void reserve_boot_images(void) {
+    struct ps5_heap_stats heap = {0};
+    ps5_heap_stats(&heap);
+    if (heap.range_bytes != PS5_HEAP_RANGE ||
+        !((heap.range_base >= (16ull << 30) &&
+           heap.range_base <= (uintptr_t)G2H(ALIAS_BASE) - PS5_HEAP_RANGE) ||
+          heap.range_base == (240ull << 30)))
+        rt_fatal("full title heap unavailable in a safe CPU window: base=%p bytes=%zu",
+                 (void *)heap.range_base, heap.range_bytes);
+    FILE *layout = fopen("reports/heap-layout.txt", "w");
+    if (layout) {
+        fprintf(layout, "Title heap base=%p bytes=%zu; main image host=%p\n",
+                (void *)heap.range_base, heap.range_bytes, G2H(modules[0]->base));
+        fclose(layout);
+    }
+    for (u32 m = 0; m < BOOT_MODULES; ++m) {
+        const RtModule *mod = modules[m];
+        const size_t bytes = (mod->image_size + 0xffffull) & ~0xffffull;
+        void *address = G2H(mod->base);
+        if (VirtualAlloc(address, bytes, MEM_RESERVE, PAGE_NOACCESS) != address) {
+            unsigned long error = GetLastError();
+            rt_fatal("cannot reserve boot image %s: guest=%#llx host=%p bytes=%zu error=%#lx",
+                     mod->name, mod->base, address, bytes, error);
+        }
+    }
+}
+#endif
+
 static void map_module(u32 m, const char *dir) {
     const RtModule *mod = modules[m];
     char path[1024];
@@ -1835,6 +2422,13 @@ static void map_module(u32 m, const char *dir) {
     if (!f) rt_fatal("cannot open %s", path);
     u64 size = (mod->image_size + 0xFFFF) & ~0xFFFFull, text = (mod->text_size + 0xFFF) & ~0xFFFull;
     u8 *image = VirtualAlloc(G2H(mod->base), size, MEM_COMMIT, PAGE_READWRITE);   /* inside its reservation (NROs) */
+#ifdef SSBU_PS5
+    if (m < BOOT_MODULES && image != G2H(mod->base)) {
+        unsigned long error = GetLastError();
+        rt_fatal("cannot commit reserved boot image %s: guest=%#llx host=%p bytes=%llu error=%#lx",
+                 mod->name, mod->base, G2H(mod->base), size, error);
+    }
+#endif
     /* (rollback netplay, SSBU_RB: modules' writes are watched, so a savestate copies only the pages written) */
     if (image != G2H(mod->base))
         image = VirtualAlloc(G2H(mod->base), size, MEM_RESERVE | MEM_COMMIT | (kernel_rb_switch() ? MEM_WRITE_WATCH : 0), PAGE_READWRITE);
@@ -1923,6 +2517,20 @@ static const RtModule *nro_by_index(u32 k);
 static void load_plugin_dlls(void);
 
 static void load(const char *dir) {
+    const char *trace_path = getenv("SSBU_NRO_TRACE");
+    const char *trace_mode = "wx";
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    if (!trace_path) {
+        trace_path = SSBU_GAME_DATA_DIRECTORY "/reports/module-load.tsv";
+        trace_mode = "w";
+    }
+#endif
+    if (trace_path && *trace_path) {
+        nro_trace = fopen(trace_path, trace_mode);
+        if (!nro_trace) { perror("cannot create SSBU_NRO_TRACE"); exit(2); }
+        fputs("sequence\tthread\tevent\tbuild_id\tmodule\tbase\n", nro_trace);
+        rt_nro_event("startup", "", "", 0);
+    }
     u32 funcs = 0, exports = 0, relocs = 0, hooked = 0;
     load_plugin_dlls();
     for (u32 m = 0; m < module_count; m++) { funcs += modules[m]->func_count; exports += modules[m]->export_count; }
@@ -2049,6 +2657,7 @@ void fighter_src_module_loaded(const char *module, u64 base); /* (hle_fighter_sr
 u64 rt_load_nro(Cpu *c, u64 image) {
     char id[65];
     for (int i = 0; i < 32; i++) snprintf(id + 2 * i, 3, "%02X", *P(u8, image + 0x40 + i));
+    rt_nro_event("request", id, "", 0);
     for (int n = 64; n > 1 && id[n - 1] == '0'; n--) id[n - 1] = 0;
     return load_nro(c, id, NULL);
 }
@@ -2059,17 +2668,41 @@ static u64 load_nro(Cpu *c, const char *id, const char *name) {
     static SRWLOCK lock = SRWLOCK_INIT;
     AcquireSRWLockExclusive(&lock);
     for (u32 m = BOOT_MODULES; m < module_count; m++)
-        if (id ? !strcmp(modules[m]->build_id, id) : !strcmp(modules[m]->name, name)) { ReleaseSRWLockExclusive(&lock); return modules[m]->base; }
+        if (id ? !strcmp(modules[m]->build_id, id) : !strcmp(modules[m]->name, name)) {
+            rt_nro_event("reuse", id, modules[m]->name, modules[m]->base);
+            ReleaseSRWLockExclusive(&lock);
+            return modules[m]->base;
+        }
     const RtModule *mod = NULL;
     for (u32 k = 0; k < nro_count_all() && !mod; k++)
         if (id ? !strcmp(nro_by_index(k)->build_id, id) : !strcmp(nro_by_index(k)->name, name)) mod = nro_by_index(k);
-    if (!mod || module_count == MAX_MODULES) { ReleaseSRWLockExclusive(&lock); return 0; }
+#ifdef _WIN32
+    if (nro_trace && id && (!mod || !mod->funcs)) {   /* (a module asked for by name may be missing) */
+        rt_nro_event(mod ? "unavailable" : "unknown-id", id, mod ? mod->name : "", 0);
+        ReleaseSRWLockExclusive(&lock);
+        rt_fatal("desktop reference lacks requested module %s (%s)", mod ? mod->name : "unknown", id);
+    }
+#endif
+#ifdef __ORBIS__   /* (the eboot has the NROs' tables without their code: runtime/ps4/elfload.c loads it) */
+    if (mod && module_count < MAX_MODULES) {
+        const RtModule *rt_ps4_load_nro_code(const RtModule *stub);
+        const RtModule *code = rt_ps4_load_nro_code(mod);
+        if (!code) { ReleaseSRWLockExclusive(&lock); rt_fatal("cannot load the code of %s (dump/nro/%s.so)", mod->name, mod->name); }
+        mod = code;
+    }
+#endif
+    if (!mod || module_count == MAX_MODULES) {
+        rt_nro_event(mod ? "capacity-error" : "unknown-id", id, name, 0);
+        ReleaseSRWLockExclusive(&lock);
+        return 0;
+    }
     u32 m = module_count;
     modules[m] = mod;
     map_module(m, rt_data_dir);
     qsort(by_host, by_host_count, sizeof *by_host, by_host_cmp);
     publish_exports(m);
     u32 relocs = bind_module(m);
+    rt_nro_event("bound", id, mod->name, mod->base);
     module_count++;
     ReleaseSRWLockExclusive(&lock);
     printf("[ro] loaded %s at %#llx: %u functions, %u exports, %u symbol relocations\n",
@@ -2082,6 +2715,7 @@ static u64 load_nro(Cpu *c, const char *id, const char *name) {
     }
     rtld_module_loaded(mod->base, mod->image_size);
     if (mod->init != mod->base) rt_call(c, mod->init);
+    rt_nro_event("init-complete", id, mod->name, mod->base);
     skyline_module_loaded(mod->name, mod->base);
     native_mods_module_loaded();   /* (hle_native_mods.c: hooks by name waiting for this module) */
     fighter_src_module_loaded(mod->name, mod->base);   /* (hle_fighter_src.c: its fighter library's C++ scripts) */
@@ -2572,6 +3206,10 @@ int main(int argc, char **argv) {
 #ifdef SSBU_GAME_DLL
     if (argc == 2 && !strcmp(argv[1], "--game-library")) return game_open(1) ? 0 : 4;
 #endif
+#ifdef __ORBIS__
+    void ps4_start(const char **dir, int *options);   /* (runtime/ps4/start.c: /data/SSBU, its log) */
+    ps4_start(&dir, &options);
+#endif
     if (!dir) { fprintf(stderr, "usage: ssbu <directory with *.reloc.bin images> [--trace]\n"); return 2; }
     display_dpi_aware();
 #ifdef _WIN32
@@ -2644,20 +3282,35 @@ int main(int argc, char **argv) {
     rt_data_dir = dir;
     void mods_start(const char *data_dir);   /* (hle_mod_switch.c: a pending apply of the mods, the code patches' switch) */
     mods_start(dir);
+#ifndef __ORBIS__   /* (no Discord on the consoles) */
     void discord_start(void);   /* (net_discord.c: Discord's sign-in and Rich Presence, when its SDK is beside the program) */
     discord_start();
+#endif
+#ifdef SSBU_PS5
+    reserve_boot_images();
+    fprintf(stderr, "[boot] reserving guest memory\n");
+#endif
     kernel_init();
+#ifdef SSBU_PS5
+    fprintf(stderr, "[boot] mapping startup modules from %s\n", dir);
+#endif
     load(dir);
     void mod_refresh_init(void);
     mod_refresh_init();   /* material lifetime hooks, before guest threads start */
     movie_test_start();
     test_fight_start();
+#ifdef SSBU_PS5
+    fprintf(stderr, "[boot] startup modules mapped; starting display and guest thread\n");
+#endif
 #ifndef _WIN32
 #ifndef __APPLE__
     void gfx_nv_cache_early(void);   /* (gpu_d3d11.c, #638: NVIDIA's driver cache path before SDL loads the Vulkan driver) */
     gfx_nv_cache_early();
     void gfx_mesa_cache_early(void);   /* (the same for Mesa's drivers) */
     gfx_mesa_cache_early();
+#endif
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY) && !defined(PS5_NO_HITCH54A)
+    log54_start();   /* (the early start-up lines above went straight to the file) */
 #endif
     rt_window_init();   /* (SDL wants its window and events on the main thread, which then runs them) */
 #endif
@@ -2684,7 +3337,11 @@ int main(int argc, char **argv) {
 #else
     (void)t;
     if (status_every > 0) CloseHandle(CreateThread(NULL, 0, status_thread, NULL, 0, NULL));
+#if defined(SSBU_PS5) && defined(SSBU_GAME_DATA_DIRECTORY)
+    rt_window_loop(1, sample_title_heap);
+#else
     rt_window_loop(0, NULL);
+#endif
 #endif
     return 0;
 }

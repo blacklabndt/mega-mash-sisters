@@ -45,13 +45,19 @@ static u32 nmaps;
 static u64 next_dev = 0x10000000;
 
 u32 host1x_map(u32 handle) {
-    for (u32 i = 0; i < nmaps; i++)
-        if (maps[i].handle == handle) return (u32)maps[i].dev;
     u64 size = handle < NVMAP_MAX ? gpu_maps[handle].size : 0;
+    u32 known = nmaps;   /* BUG68A: where an earlier handle of this number, of another size, is: replaced */
+    for (u32 i = 0; i < nmaps; i++)
+        if (maps[i].handle == handle) {
+#if defined SSBU_PS5 && !defined PS5_NO_BUG68A
+            if (maps[i].size != size) { known = i; break; }
+#endif
+            return (u32)maps[i].dev;
+        }
     u64 span = (size + 0xFFFF) & ~0xFFFFull;
     if (!span) span = 0x10000;
     if (next_dev + span > 0xFF000000ull) next_dev = 0x10000000;   /* (wraps: old mappings are long gone by then) */
-    u32 slot = nmaps < 4096 ? nmaps++ : handle % 4096;
+    u32 slot = known < nmaps ? known : nmaps < 4096 ? nmaps++ : handle % 4096;
     maps[slot].dev = next_dev;
     maps[slot].size = size;
     maps[slot].handle = handle;

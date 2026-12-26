@@ -433,8 +433,100 @@ static void macro_method(Channel *ch, Engine *e, u32 method, u32 arg, int last) 
     }
 }
 
+#if defined(SSBU_PS5) && (!defined(PS5_NO_NEXT68) || !defined(PS5_NO_MERGE68))
+/* The 3D engine's methods that do something each time they are written, also with the value they already hold (END aside) */
+static inline int acts68(u32 method) {
+    return method == 0x6C3 || method == 0x0B2 || method == 0x06C || method == 0x06D || method == 0x674 || method == 0x046 || method == 0x048 ||
+           (method >= 0x8E4 && method <= 0x8F3) || method == M_CB_BIND(0) || method == M_CB_BIND(1) || method == M_CB_BIND(2) ||
+           method == M_CB_BIND(3) || method == M_CB_BIND(4);
+}
+#endif
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_MERGE68)
+/* MERGE68: the driver issues an instanced draw as a loop of BEGIN (bit 26: next instance), counts, END. Each END was a draw of its
+ * own here (9 draws of 10 on the results screen). Now a draw waits until something changes: while only further instances of it come,
+ * they are counted, and the back end gets them in one call (gfx_draw_run: how many; d3d11_draw decides whether they can really be
+ * one instanced draw, and otherwise draws them one by one as before). Nothing it reads may change before it is drawn, so every
+ * write that changes a register or does something draws it first (merge68_write), as does everything that is not a method of the
+ * same engine, and the end of the submission. */
+u32 gfx_draw_run = 1;
+static struct { Engine *e; u32 begin, n; int indexed, next; } run68;   /* (n 0: none waiting; next: the BEGIN of a further instance was seen) */
+static void merge68_flush(void) {
+    if (!run68.n) return;
+    Engine *e = run68.e;
+    u32 now = e->regs[M_BEGIN];
+    gfx_draw_run = run68.n;
+    run68.n = 0;
+    e->regs[M_BEGIN] = run68.begin;   /* (the first instance's: whether the count starts again) */
+    gfx_draw(e->regs, e->cb, run68.indexed);
+    for (; gfx_draw_run > 1; gfx_draw_run--) {   /* (d3d11_draw took them all and left 1; a back end that knows nothing of runs drew one) */
+        e->regs[M_BEGIN] |= 1u << 26;
+        gfx_draw(e->regs, e->cb, run68.indexed);
+    }
+    e->regs[M_BEGIN] = now;
+    if (gpu_lat_on) lat_note_draw(e->regs);
+}
+static void merge68_write_waiting(const Engine *e, u32 method, u32 arg) {   /* (before the register takes the value) */
+    if (e == run68.e && e->cls == CLASS_3D) {
+        if (method == M_END || (method >= 0xD00 && method < 0xE00)) return;   /* (0xD00: the macros' own memory) */
+        if (method == M_BEGIN) {
+            if ((arg >> 26 & 3) == 1 && !((arg ^ run68.begin) & ~(3u << 26))) { run68.next = 1; return; }
+        } else if (e->regs[method] == arg && !acts68(method) && !(method == M_DRAW_INDEX_COUNT && !run68.indexed) &&
+                   !(method == M_VERTEX_ARRAY_COUNT && run68.indexed)) return;
+    }
+    merge68_flush();
+}
+static inline void merge68_write(const Engine *e, u32 method, u32 arg) {
+    if (run68.n) merge68_write_waiting(e, method, arg);
+}
+static void merge68_draw(Engine *e) {   /* END */
+    if (gpu_job_hidden) { merge68_flush(); return; }
+    if (run68.n && run68.e == e && run68.next && e->indexed == run68.indexed && run68.n < 0x10000) { run68.n++; run68.next = 0; return; }
+    merge68_flush();
+    run68.e = e; run68.begin = e->regs[M_BEGIN]; run68.indexed = e->indexed; run68.next = 0; run68.n = 1;
+}
+#define MERGE68(...) __VA_ARGS__
+#else
+#define MERGE68(...)
+#endif
+
+#if defined(SSBU_PS5) && !defined(PS5_NO_NEXT68)
+/* NEXT68: how many draws are further instances of the draw before them (BEGIN bit 26), and how many of those come with
+ * nothing else changed since (they could be one instanced draw). Counted only. Reported in the [view65] line. */
+static u64 next68_draws, next68_same;
+static u32 next68_why[0x1000];                /* what changed first, for those that could not */
+static u32 next68_first = 1;                  /* since the last draw: 0 nothing, else 1 + the first method that changed something */
+static int next68_indexed;
+static inline void next68_write(const Engine *e, u32 method, u32 arg) {
+    if (next68_first || (e->cls == CLASS_3D && (method == M_END || (method >= 0xD00 && method < 0xE00)))) return;   /* (0xD00: the macros' own memory) */
+    u32 diff = e->regs[method] ^ arg;
+    if (e->cls == CLASS_3D && method == M_BEGIN) diff &= ~(3u << 26);
+    if (diff || e->cls != CLASS_3D || acts68(method)) next68_first = 1 + method;
+}
+static void next68_draw(const Engine *e) {
+    if (e->regs[M_BEGIN] >> 26 & 1) {
+        next68_draws++;
+        if (!next68_first && e->indexed == next68_indexed) next68_same++;
+        else next68_why[next68_first ? (next68_first - 1) & 0xFFF : M_DRAW_INDEX_COUNT]++;
+    }
+    next68_first = 0;
+    next68_indexed = e->indexed;
+}
+void gpu_next68(u64 *draws, u64 *same, u32 *why, u32 *times) {   /* since the last call */
+    *draws = next68_draws; *same = next68_same; *why = *times = 0;
+    for (u32 i = 0; i < 0x1000; i++) if (next68_why[i] > *times) { *times = next68_why[i]; *why = i; }
+    next68_draws = next68_same = 0;
+    memset(next68_why, 0, sizeof next68_why);
+}
+#define NEXT68(...) __VA_ARGS__
+#else
+#define NEXT68(...)
+#endif
+
 static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg) {
     (void)ch;
+    MERGE68(merge68_write(e, method, arg);)
+    NEXT68(next68_write(e, method, arg);)
     e->regs[method] = arg;
     switch (e->cls) {
     case CLASS_3D:
@@ -479,7 +571,7 @@ static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg) {
             e->regs[0x8E3] += 4;
             break;
         }
-        case 0x585: gpu_stat_draws++; if (!gpu_job_hidden) gfx_draw(e->regs, e->cb, e->indexed); if (gpu_lat_on && !gpu_job_hidden) lat_note_draw(e->regs); break;
+        case 0x585: gpu_stat_draws++; NEXT68(if (!gpu_job_hidden) next68_draw(e);) MERGE68(merge68_draw(e); break;) if (!gpu_job_hidden) gfx_draw(e->regs, e->cb, e->indexed); if (gpu_lat_on && !gpu_job_hidden) lat_note_draw(e->regs); break;
         case M_DRAW_INDEX_COUNT: e->indexed = 1; break;                                /* indexed draw follows */
         case M_VERTEX_ARRAY_COUNT: e->indexed = 0; break;
         case 0x674: if (!gpu_job_hidden) gfx_clear(e->regs, arg); if (gpu_lat_on && !gpu_job_hidden) lat_note_clear(e->regs, arg); break;             /* clear surface */
@@ -518,11 +610,13 @@ static void engine_method(Channel *ch, Engine *e, u32 method, u32 arg) {
 static void method(Channel *ch, u32 sub, u32 m, u32 arg, int last) {
     gpu_stat_methods++;
     if (m < 0x40) {
-        if (m == 0) {   /* bind an engine class to the subchannel */
+        MERGE68(merge68_flush();)   /* (a semaphore, another engine class) */
+        if (m == 0) {  /* bind an engine class to the subchannel */
             if (!ch->sub[sub]) ch->sub[sub] = calloc(1, sizeof(Engine));
             ch->sub[sub]->cls = arg & 0xFFFF;
             if (ch->sub[sub]->cls == CLASS_3D && !ch->sub[sub]->mme) ch->sub[sub]->mme = calloc(1, sizeof(Mme));
         }
+        NEXT68(if (!next68_first) next68_first = 1 + m;)
         fifo_method(ch, m, arg);
         return;
     }
@@ -554,6 +648,8 @@ static int try_cb_batch(Engine *e, u32 mode, u32 m, const u32 *args, u32 avail) 
     if (!g) return 0;
     for (u64 off = 0x1000 - (cb & 0xFFF); off < bytes; off += 0x1000)
         if (gpu_va_to_guest(cb + off) != g + off) return 0;
+    MERGE68(merge68_flush();)
+    NEXT68(if (!next68_first) next68_first = 1 + 0x8E4;)
     memcpy(P(void, g), args, (size_t)bytes);
     gpu_rb_wrote(g, bytes);
     gfx_stream_wrote(cb, bytes);
@@ -605,6 +701,7 @@ static void run_list(Channel *ch, const u32 *w, u64 n) {
 void gpu_submit(u32 channel, const u64 *entries, u32 count) {
     Channel *ch = &channels[channel & 0xFF];
     gpu_stat_batches++;
+    NEXT68(next68_first = 1;)   /* (another submission: never one draw call) */
     for (u32 i = 0; i < count; i++) {
         u64 e = entries[i];
         u64 va = e & 0xFFFFFFFFFCull, words = (e >> 42) & 0x1FFFFF;
@@ -613,5 +710,6 @@ void gpu_submit(u32 channel, const u64 *entries, u32 count) {
         u64 g = guest(va);
         if (g) run_list(ch, P(u32, g), words);
     }
+    MERGE68(merge68_flush();)   /* (nothing waits past its submission) */
     gfx_stream_end();
 }

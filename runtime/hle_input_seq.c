@@ -99,7 +99,14 @@ static const char *step(Parse *t, SeqStep *st) {
         if (!take(t, ':')) return "expected ':' and the keys after the range";
         if ((e = keys(t, st))) return e;
         st->wait = SEQ_PERIOD;
+#ifdef SSBU_AUTOTEST   /* (a hold after the period, as @untilmark has: the console's pad needs longer presses) */
+        if (take(t, '/')) {
+            if (!number(t, &st->wait)) return "expected a period in ticks after '/'";
+            if ((e = hold(t, &st->hold))) return e;
+        }
+#else
         if (take(t, '/') && !number(t, &st->wait)) return "expected a period in ticks after '/'";
+#endif
         if (st->wait <= st->hold) return "the period must be longer than the hold (8)";
     } else if (starts(t, "@draws:")) {
         st->kind = SEQ_DRAWS;

@@ -127,7 +127,12 @@ int rt_plugin_patches_on(void);
  * and Metal's reservations above), so there the guest lives 1 TiB up - the layout it sees is
  * the same everywhere. (Macros, which elsewhere add nothing: the files built at -O0 compile as
  * before.) */
-#ifdef __APPLE__
+#if defined(__PROSPERO__)
+/* Place the guest alias range at 64 GiB. All game-owned regions through
+ * 0x7800000000 then sit below the PS5 GPU device window (256..512 GiB). */
+#define RT_MEMBASE (0ull - 0x5000000000ull)
+#define RT_HOST(a) ((void *)(uintptr_t)((u64)(a) + RT_MEMBASE))
+#elif defined(__APPLE__)
 #define RT_MEMBASE 0x10000000000ull
 #define RT_HOST(a) ((void *)(uintptr_t)((u64)(a) + RT_MEMBASE))
 #else
@@ -435,6 +440,20 @@ static inline f32 fminnmS(f32 a, f32 b) { return a != a || b != b ? rt_nan_nmS(a
 static inline f64 fmaxnmD(f64 a, f64 b) { return a != a || b != b ? rt_nan_nmD(a, b) : fmaxD(a, b); }
 static inline f64 fminnmD(f64 a, f64 b) { return a != a || b != b ? rt_nan_nmD(a, b) : fminD(a, b); }
 
+#if !defined(__FMA__) && !defined(fmaf)   /* (Windows without FMA3 has rt_fmaf_v2, above) */
+/* A processor without fused multiply-add (the PS4's Jaguar): libm's fmaf is a call for each one -
+ * four for a vector's - with the registers spilled around it. Its common case inline: the product
+ * is exact in double, and the sum rounded to double and then to float is fmaf's result, unless that
+ * sum lies halfway between two floats (or is not finite): those go to libm's, as before. */
+static inline f32 rt_fmaf(f32 a, f32 b, f32 c) {
+    f64 r = (f64)a * b + c;
+    u64 u; memcpy(&u, &r, 8);
+    if (__builtin_expect((u & 0x1FFFFFFFull) != 0x10000000ull, 1) && (u >> 52 & 0x7FF) != 0x7FF) return (f32)r;
+    return (fmaf)(a, b, c);
+}
+#define fmaf(a, b, c) rt_fmaf(a, b, c)
+#endif
+
 /* fmulx / Newton-Raphson step helpers: fused, and inf * 0 has a defined result. A NaN product
  * comes only from that or from a NaN operand, so both are looked at only then. The steps negate
  * their first operand before they look for NaNs (FPRecipStepFused, FPRSqrtStepFused). */
@@ -468,17 +487,38 @@ static inline f64 rt_frsqrts64(f64 a, f64 b) {
 /* Reciprocal and reciprocal-square-root estimates: the architecture's table algorithm,
  * which x86's rcpps / rsqrtps do not reproduce. */
 static inline u32 rt_recip_est(u32 a) { a = a * 2 + 1; return ((1u << 19) / a + 1) / 2; }
-/* (The manual's loop - b = 512; while (a * (b + 1)^2 < 2^28) b++; return (b + 1) / 2 - takes up
- * to 500 steps: k = b + 1 is found from sqrt and corrected exactly instead, the same for every a,
- * which tests/test_recomp_helpers.py checks.) */
-static inline u32 rt_rsqrt_est(u32 a) {
-    a = a < 256 ? a * 2 + 1 : ((a & ~1u) + 1) * 2;
-    u32 k = (u32)sqrt((f64)(1u << 28) / a);
-    if (k < 513) k = 513;
-    while (k > 513 && (u64)a * (k - 1) * (k - 1) >= (1ull << 28)) k--;
-    while ((u64)a * k * k < (1ull << 28)) k++;
-    return k / 2;
-}
+/* The reciprocal square root's, for a in [128, 512): the architecture's loop
+ *     a = a < 256 ? a * 2 + 1 : ((a & ~1) + 1) * 2;  b = 512;
+ *     while (a * (b + 1) * (b + 1) < 2^28) b++;      return (b + 1) / 2;
+ * takes up to ~500 steps an estimate - a vector's four of them - and the game normalises its
+ * vectors with it: half of a match's main thread on the PS4 (v00.17). Its results, worked out once. */
+static const u16 rt_rsqrt_table[384] = {
+    511, 509, 507, 505, 503, 501, 499, 498, 496, 494, 492, 490, 489, 487, 485, 484,
+    482, 480, 479, 477, 475, 474, 472, 471, 469, 468, 466, 465, 463, 462, 460, 459,
+    457, 456, 454, 453, 452, 450, 449, 448, 446, 445, 444, 442, 441, 440, 439, 437,
+    436, 435, 434, 432, 431, 430, 429, 428, 426, 425, 424, 423, 422, 421, 420, 419,
+    418, 416, 415, 414, 413, 412, 411, 410, 409, 408, 407, 406, 405, 404, 403, 402,
+    401, 400, 399, 398, 397, 396, 396, 395, 394, 393, 392, 391, 390, 389, 388, 387,
+    387, 386, 385, 384, 383, 382, 382, 381, 380, 379, 378, 377, 377, 376, 375, 374,
+    374, 373, 372, 371, 370, 370, 369, 368, 367, 367, 366, 365, 365, 364, 363, 362,
+    361, 361, 360, 360, 359, 359, 357, 357, 356, 356, 355, 355, 353, 353, 352, 352,
+    351, 351, 349, 349, 348, 348, 347, 347, 346, 346, 344, 344, 343, 343, 342, 342,
+    341, 341, 340, 340, 338, 338, 337, 337, 336, 336, 335, 335, 334, 334, 333, 333,
+    332, 332, 331, 331, 330, 330, 328, 328, 327, 327, 326, 326, 325, 325, 324, 324,
+    323, 323, 322, 322, 321, 321, 320, 320, 319, 319, 318, 318, 317, 317, 316, 316,
+    316, 316, 315, 315, 314, 314, 313, 313, 312, 312, 311, 311, 310, 310, 309, 309,
+    308, 308, 307, 307, 307, 307, 306, 306, 305, 305, 304, 304, 303, 303, 302, 302,
+    302, 302, 301, 301, 300, 300, 299, 299, 298, 298, 298, 298, 297, 297, 296, 296,
+    295, 295, 294, 294, 294, 294, 293, 293, 292, 292, 291, 291, 291, 291, 290, 290,
+    289, 289, 289, 289, 288, 288, 287, 287, 286, 286, 286, 286, 285, 285, 284, 284,
+    284, 284, 283, 283, 282, 282, 282, 282, 281, 281, 280, 280, 280, 280, 279, 279,
+    278, 278, 278, 278, 277, 277, 276, 276, 276, 276, 275, 275, 275, 275, 274, 274,
+    273, 273, 273, 273, 272, 272, 272, 272, 271, 271, 270, 270, 270, 270, 269, 269,
+    269, 269, 268, 268, 267, 267, 267, 267, 266, 266, 266, 266, 265, 265, 265, 265,
+    264, 264, 264, 264, 263, 263, 262, 262, 262, 262, 261, 261, 261, 261, 260, 260,
+    260, 260, 259, 259, 259, 259, 258, 258, 258, 258, 257, 257, 257, 257, 256, 256,
+};
+static inline u32 rt_rsqrt_est(u32 a) { return rt_rsqrt_table[a - 128]; }
 #define RT_FRAC52 0xFFFFFFFFFFFFFull
 static inline u64 rt_frecpe_frac(u64 frac, int *exp, int top) {
     if (!*exp) {

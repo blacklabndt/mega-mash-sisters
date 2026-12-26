@@ -22,7 +22,7 @@
 #include <dirent.h>
 #include <execinfo.h>
 #include <fcntl.h>
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ORBIS__)
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
 #endif
@@ -44,6 +44,13 @@
 #endif
 
 #include <windows.h>
+
+/* macOS and the PS4: memory and the write watch (runtime/macos/memory.c, runtime/ps4/memory.c) and
+ * waiting on an address (runtime/macos/platform.c, runtime/ps4/platform.c) are the platform's. */
+#if defined(__APPLE__) || defined(__ORBIS__)
+#define RT_PLATFORM_MEMORY 1
+#define RT_PLATFORM_FUTEX 1
+#endif
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -72,7 +79,7 @@ DWORD rt_win32_error(int err) {
 static BOOL fail_errno(void) { last_error = rt_win32_error(errno); return FALSE; }
 
 /* ---- locks and condition variables ------------------------------------------------------- */
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__ORBIS__)
 _Static_assert(offsetof(CRITICAL_SECTION, OwningThread) == offsetof(pthread_mutex_t, __data.__owner) && sizeof(CRITICAL_SECTION) == sizeof(pthread_mutex_t),
                "CRITICAL_SECTION's OwningThread is glibc's mutex owner");
 #endif
@@ -83,14 +90,15 @@ void InitializeCriticalSection(CRITICAL_SECTION *cs) {
     pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&cs->m, &a);
     pthread_mutexattr_destroy(&a);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ORBIS__)
     cs->OwningThread = 0;
     cs->depth = 0;
 #endif
 }
 
-#ifdef __APPLE__
-/* (runtime/macos/platform.c: os_sync_wait_on_address, or __ulock_wait2 before macOS 14.4) */
+#ifdef RT_PLATFORM_FUTEX
+/* (runtime/macos/platform.c: os_sync_wait_on_address, or __ulock_wait2 before macOS 14.4;
+ * runtime/ps4/platform.c: condition variables by address) */
 int rt_futex_wait(volatile int *addr, int value, DWORD ms);
 void rt_futex_wake(volatile int *addr, int all);
 
@@ -203,6 +211,10 @@ typedef struct Obj {
     LPTHREAD_START_ROUTINE fn;
     void *param;
     int fd;                        /* files */
+#ifdef __ORBIS__
+    u8 *stack_base;                /* threads: the stack's reservation (runtime/ps4/memory.c), its size */
+    size_t stack_size;
+#endif
     DIR *dir;                      /* searches: the names found, in order, and the next one */
     char **names;
     int nnames, next;
@@ -280,8 +292,16 @@ static u64 monotonic_ns(void) {
 }
 
 static void sleep_until_ns(u64 t) {
+#ifdef __ORBIS__   /* (relative sleeps, to the time left each time round) */
+    for (u64 now = monotonic_ns(); now < t; now = monotonic_ns()) {
+        u64 ns = t - now;
+        struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+        nanosleep(&ts, NULL);
+    }
+#else
     struct timespec ts = {(time_t)(t / 1000000000ull), (long)(t % 1000000000ull)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+#endif
 }
 #endif
 
@@ -480,18 +500,74 @@ HANDLE GetCurrentProcess(void) { return PSEUDO_PROCESS; }
 /* A signal stack for every thread we start, so that a fault report (stack overflows included)
  * has room to run. */
 void rt_thread_signal_stack(void) {
+#ifdef __ORBIS__   /* (the port's pthread_create gives every thread one: port/ps4_crashlog.cpp) */
+    return;
+#endif
     stack_t ss = {0};
     ss.ss_size = 256 << 10;
     ss.ss_sp = mmap(NULL, ss.ss_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (ss.ss_sp != MAP_FAILED) sigaltstack(&ss, NULL);
 }
 
+#ifdef __ORBIS__
+void *rt_ps4_stack(size_t size, size_t eager);   /* (runtime/ps4/memory.c) */
+int ps4_thread_rename(void *thread, const char *name) __asm__("scePthreadRename");
+void *ps4_thread_self(void) __asm__("scePthreadSelf");
+
+/* A thread's stack is reused by a later thread of the same size, its pages mapped already: guest
+ * threads come and go all the time, each with a 256 MiB stack (kernel.c HOST_STACK), and the host
+ * range's address space would run out (v00.07: after ~2.5 minutes). A stack is taken again only
+ * a while after its thread let it go (it still runs on it to its end). */
+#define SPARE_STACKS 128
+static struct { u8 *base; size_t size; u64 since; } spare_stacks[SPARE_STACKS];
+static int nspare_stacks;
+static pthread_mutex_t spare_lock = PTHREAD_MUTEX_INITIALIZER;
+static u64 monotonic_ns(void);
+
+static u8 *stack_take(size_t size) {
+    u64 now = monotonic_ns();
+    pthread_mutex_lock(&spare_lock);
+    for (int i = 0; i < nspare_stacks; i++)
+        if (spare_stacks[i].size == size && now - spare_stacks[i].since > 200000000ull) {
+            u8 *base = spare_stacks[i].base;
+            spare_stacks[i] = spare_stacks[--nspare_stacks];
+            pthread_mutex_unlock(&spare_lock);
+            return base;
+        }
+    pthread_mutex_unlock(&spare_lock);
+    return rt_ps4_stack(size, 1u << 20);
+}
+
+static void stack_give(u8 *base, size_t size) {
+    pthread_mutex_lock(&spare_lock);
+    if (nspare_stacks < SPARE_STACKS) {
+        spare_stacks[nspare_stacks].base = base;
+        spare_stacks[nspare_stacks].size = size;
+        spare_stacks[nspare_stacks].since = monotonic_ns();
+        nspare_stacks++;
+    }
+    pthread_mutex_unlock(&spare_lock);
+}
+#endif
+
 static void *thread_start(void *arg) {
     Obj *o = arg;
     o->tid = self_tid();
+#ifdef SSBU_PS5_SIGNAL_STACK
+    extern void *rt_guest_signal_stack_install(void);
+    extern void rt_guest_signal_stack_release(void *);
+    void *signal_stack = rt_guest_signal_stack_install();
+#else
     rt_thread_signal_stack();
+#endif
     DWORD code = o->fn(o->param);
+#ifdef SSBU_PS5_SIGNAL_STACK
+    rt_guest_signal_stack_release(signal_stack);
+#endif
     (void)code;
+#ifdef __ORBIS__
+    if (o->stack_base) stack_give(o->stack_base, o->stack_size);
+#endif
     forget_description(o->tid);
     obj_signal(o);
     obj_release(o);   /* (the thread's own reference) */
@@ -509,7 +585,16 @@ HANDLE CreateThread(void *security, SIZE_T stack, LPTHREAD_START_ROUTINE fn, LPV
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (!stack) stack = 8u << 20;
     stack = (stack + 0xFFFF) & ~(SIZE_T)0xFFFF;
+#ifdef __ORBIS__
+    /* The PS4's thread stacks are flexible memory, a few hundred MiB in all: from the lazy host
+     * range instead (direct memory, mapped as touched; its top 1 MiB at once: system calls with
+     * buffers on the stack cannot fault pages in). The stack stays when the thread ends. */
+    u8 *base = stack_take(stack);
+    if (base) { pthread_attr_setstack(&a, base + 0x10000, stack); o->stack_base = base; o->stack_size = stack; }
+    else pthread_attr_setstacksize(&a, 2u << 20);
+#else
     pthread_attr_setstacksize(&a, stack);
+#endif
 #ifdef __APPLE__
     /* The game's threads (the guest's, the renderer, audio, input) keep pace with frames: on
      * Apple silicon a thread's class decides between the performance and efficiency cores.
@@ -597,7 +682,11 @@ HRESULT SetThreadDescription(HANDLE thread, PCWSTR description) {
     set_description(tid, text);
     char shortname[16];
     snprintf(shortname, sizeof shortname, "%s", text);
+#ifdef __ORBIS__   /* (libkernel's: the calling thread only) */
+    if (thread == PSEUDO_THREAD || pthread_equal(rt_thread_pthread(thread), pthread_self())) ps4_thread_rename(ps4_thread_self(), shortname);
+#else
     pthread_setname_np(thread == PSEUDO_THREAD ? pthread_self() : rt_thread_pthread(thread), shortname);
+#endif
     return S_OK;
 }
 
@@ -605,7 +694,15 @@ BOOL SetThreadPriority(HANDLE thread, int priority) {
     RtTid tid = thread == PSEUDO_THREAD ? self_tid() : rt_thread_tid(thread);
     if (!tid) return FALSE;
     int nice = priority <= THREAD_PRIORITY_LOWEST ? 5 : priority == THREAD_PRIORITY_BELOW_NORMAL ? 2 : 0;
+#ifndef __ORBIS__
     setpriority(PRIO_PROCESS, (id_t)tid, nice);   /* (raising priority needs privileges: left as it is) */
+#else
+    /* Priorities stay as they are (700): libkernel's scheduler runs a higher priority first, always,
+     * and DXVK's and the runtime's spinlocks spin at their own; with the shader compilers lowered
+     * (and the renderer raised), v00.09 froze in its first match - a lock's holder that never ran
+     * again. */
+    (void)nice; (void)priority;
+#endif
     return TRUE;
 }
 #endif
@@ -721,9 +818,14 @@ LPVOID CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_R
                     is what hle_fiber.c passes, and it is the one that matters) */
     size_t size = reserve ? reserve : commit ? commit : (1u << 20);
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
+#ifdef __ORBIS__   /* (the lazy host range, its lowest chunk the guard: rt_ps4_stack) */
+    u8 *stack = rt_ps4_stack(size, 64u << 10);
+    if (!stack) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+#else
     u8 *stack = mmap(NULL, size + 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     mprotect(stack, 0x10000, PROT_NONE);   /* a guard below */
+#endif
     Fiber *f = calloc(1, sizeof *f);
     if (!f) { munmap(stack, size + 0x10000); last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     f->fn = fn;
@@ -767,7 +869,11 @@ void SwitchToFiber(LPVOID fiber) {
 void DeleteFiber(LPVOID fiber) {
     Fiber *f = fiber;
     if (!f || f == current_fiber) return;
+#ifdef __ORBIS__
+    if (f->stack) VirtualFree(f->stack, 0, MEM_RELEASE);
+#else
     if (f->stack) munmap(f->stack, f->stack_size);
+#endif
     free(f);
 }
 BOOL IsThreadAFiber(void) { return current_fiber != NULL; }
@@ -840,7 +946,7 @@ void GetSystemTimeAsFileTime(FILETIME *t) {
 }
 
 /* ---- memory ------------------------------------------------------------------------------- */
-#ifndef __APPLE__   /* (macOS: runtime/macos/memory.c, with the write watch) */
+#ifndef RT_PLATFORM_MEMORY   /* (macOS: runtime/macos/memory.c, with the write watch; the PS4: runtime/ps4/memory.c) */
 #define PAGE 4096ull
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct Reservation { u64 base, size; int watch; } Reservation;
@@ -994,7 +1100,7 @@ void GetSystemInfo(SYSTEM_INFO *info) {
 }
 
 /* ---- the write watch ---------------------------------------------------------------------- */
-#ifndef __APPLE__
+#ifndef RT_PLATFORM_MEMORY
 #ifndef UFFD_USER_MODE_ONLY
 #define UFFD_USER_MODE_ONLY 1
 #endif
@@ -1255,8 +1361,8 @@ HANDLE CreateFileA(LPCSTR path, DWORD access, DWORD share, void *security, DWORD
     return o;
 }
 
-#ifdef __APPLE__
-int rt_ww_storable(const void *p, size_t n);   /* (runtime/macos/memory.c) */
+#ifdef RT_PLATFORM_MEMORY
+int rt_ww_storable(const void *p, size_t n);   /* (runtime/macos/memory.c, runtime/ps4/memory.c) */
 
 /* The read through a host buffer, a megabyte at a time, copied into buf by stores: a store to a
  * protected page faults, and the fault handler lets it through (rt_ww_fault), however often the
@@ -1288,7 +1394,7 @@ static ssize_t read_bounced(int fd, void *buf, size_t n, off_t offset, int posit
  * having filled the pages before (read() moving the file offset on by those) - so the read goes
  * back to where it started and through a host buffer. */
 static ssize_t read_some(int fd, void *buf, size_t n, off_t offset, int positional) {
-#ifdef __APPLE__   /* (macOS: always the protecting watch) */
+#ifdef RT_PLATFORM_MEMORY   /* (macOS and the PS4: always the protecting watch; the PS4's memory is also mapped on first touch) */
     off_t start = positional ? offset : lseek(fd, 0, SEEK_CUR);
     ssize_t r = positional ? pread(fd, buf, n, offset) : read(fd, buf, n);
     if (r >= 0 || errno != EFAULT) return r;
@@ -1443,7 +1549,14 @@ static int rename_noreplace(const char *a, const char *b) {
     if (!syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 1 /* RENAME_NOREPLACE */)) return 0;
     if (errno != ENOSYS && errno != EINVAL) goto failed;
 #endif
+#ifdef __ORBIS__   /* (compat.h sends stat and rename through rt_ps4_path, which finds a relative path under the data
+                    * folder; lstat and link would not find it, and every save commit failed. One process, no links.) */
+    if (stat(a, &sa)) return -1;
+    if (!stat(b, &sb) && (strcasecmp(a, b) || sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino)) { errno = EEXIST; return -1; }
+    return rename(a, b);
+#else
     if (lstat(a, &sa)) return -1;
+#ifndef SSBU_PS5   /* (one game at a time, and whether a link works there is not known: looked for, then renamed) */
     if (!S_ISDIR(sa.st_mode)) {
         if (!link(a, b)) {
             if (!unlink(a)) return 0;
@@ -1454,12 +1567,14 @@ static int rename_noreplace(const char *a, const char *b) {
         }
         if (errno == EEXIST) goto failed;
     }
+#endif
     if (!lstat(b, &sb)) { errno = EEXIST; goto failed; }
     return rename(a, b);
 failed:
     if (errno == EEXIST && !strcasecmp(a, b) && !lstat(a, &sa) && !lstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino)
         return rename(a, b);
     return -1;
+#endif
 }
 
 /* rename() is atomic. Without MOVEFILE_REPLACE_EXISTING nothing at `to` is replaced, as on
@@ -1470,10 +1585,16 @@ failed:
  * made. */
 static int flushed(const char *path, int full) {   /* 0 with errno on a real failure */
     int fd = open(path, O_RDONLY | O_CLOEXEC);
+#ifdef SSBU_PS5   /* (full: a folder. One that cannot be opened cannot be flushed: hle_fs.c flush_dir says so) */
+    if (fd < 0 && full && errno != ENOENT && errno != EIO) return 1;
+#endif
     if (fd < 0) return 0;
     int r = full ? full_fsync(fd) : fsync(fd), err = errno;
     close(fd);
     errno = err;
+#ifdef __ORBIS__   /* (hle_fs.c flush_dir: a folder's flush fails only for an I/O error) */
+    if (full && err != EIO) return 1;
+#endif
     return !r || err == EINVAL || err == ENOTSUP || err == ENOSYS;
 }
 BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {
@@ -1519,9 +1640,13 @@ DWORD GetFullPathNameA(LPCSTR path, DWORD size, LPSTR buffer, LPSTR *file_part) 
     rt_unix_path(path, in, sizeof in);
     if (in[0] == '/') snprintf(out, sizeof out, "%s", in);
     else {
+#ifdef __ORBIS__   /* (no current folder to go by: the data folder, or /app0/data for a file of dump/ the package has) */
+        snprintf(out, sizeof out, "%s", rt_ps4_path(in));
+#else
         char cwd[4096];
         if (!getcwd(cwd, sizeof cwd)) return (DWORD)fail_errno();
         snprintf(out, sizeof out, "%s/%s", cwd, in);
+#endif
     }
     size_t n = strlen(out);
     if (n + 1 > size) return (DWORD)(n + 1);
@@ -1663,6 +1788,8 @@ errno_t rand_s(unsigned int *value) {
 #ifdef __APPLE__
     arc4random_buf(value, sizeof *value);
     return 0;
+#elif defined(__ORBIS__)   /* (the port's getentropy: sceRandom) */
+    return getentropy(value, sizeof *value) == 0 ? 0 : EIO;
 #else
     return getrandom(value, sizeof *value, 0) == (ssize_t)sizeof *value ? 0 : EIO;
 #endif
@@ -1676,6 +1803,10 @@ void ExitProcess(UINT code) {
 #ifdef __APPLE__   /* (the program's Mach-O header: where it is loaded) */
 HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
 HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)&_mh_execute_header; }
+#elif defined(__ORBIS__)   /* (the OpenOrbis link.x: the start of the eboot's code) */
+extern char __text_start[];
+HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)__text_start; }
+HMODULE GetModuleHandleA(LPCSTR name) { return name ? NULL : (HMODULE)__text_start; }
 #else
 extern char __executable_start[];
 HMODULE GetModuleHandleW(LPCWSTR name) { return name ? NULL : (HMODULE)__executable_start; }
@@ -1733,7 +1864,7 @@ void *NtCurrentTeb(void) {
         size_t size = pthread_get_stacksize_np(pthread_self());
         thread_base = top;
         thread_limit = (void *)((uintptr_t)top - size);
-#else
+#elif !defined(__ORBIS__)   /* (consoles: no bounds outside a fiber. Only the rollback asks, which is not built for them) */
         pthread_attr_t attr;
         void *base = NULL;
         size_t size = 0;
@@ -1857,7 +1988,7 @@ DECLSPEC_NORETURN void RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *record)
  * CPU sets; macOS has none - its QoS classes are the lever - so there it is a no-op that
  * reports the mask it was given back, as if nothing changed. */
 DWORD_PTR SetThreadAffinityMask(HANDLE thread, DWORD_PTR mask) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ORBIS__)   /* (consoles: only rollback asks, which is off there) */
     (void)thread; (void)mask;
     return (DWORD_PTR)-1;
 #else

@@ -48,6 +48,8 @@ static inline u64 shader_program_hash(const u8 *p, u32 size) {
 static inline u64 shader_cache_hash(u64 hash, const u8 *program, u32 size, int stage) {
     if (shader_uses_pixels(program, size, stage)) hash = (hash ^ SHADER_SCALE_SALT) * 1099511628211ull;
     if (shader_uses_stacks(program, size)) hash = (hash ^ SHADER_STACK_SALT) * 1099511628211ull;
+    int fixes = shader63_changes(program, size, stage);   /* (gradients in branches, the condition code: other text) */
+    if (fixes) hash = (hash ^ (0x7368363330303030ull + (unsigned)fixes)) * 1099511628211ull;   /* "sh630000" + the bits */
     return hash;
 }
 

@@ -18,6 +18,8 @@ void menu_char(unsigned ch);
  * is in the same ones, and its button presses and wheel notches through menu_key. */
 enum { MENU_MOUSE_LEFT = 32, MENU_MOUSE_RIGHT, MENU_WHEEL_UP, MENU_WHEEL_DOWN };
 void menu_mouse_move(int x, int y, int w, int h);
+/* Open or close it at the next frame (from any thread: the PS4's pads, L3+R3). */
+void menu_request_toggle(void);
 
 /* The renderer, at each present before the overlay: the pads, the queued keys and what they
  * change. overlay is the frame-rate overlay's switch (F1). Returns MENU_SHOT when a screenshot

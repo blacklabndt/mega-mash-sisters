@@ -21,14 +21,24 @@
 
 #include "host.h"
 
+/* PS5 with the frame generation layer (PS5_FRAME_GEN): the game's own, 2. One behind, a picture's draw is the submission
+ * AFTER its QueueBuffer: the present waits only for the work before it (gpu_mark), so a late picture was presented with the
+ * buffer's old content (3 pictures old: trails when the rate drops), and the generated picture of every frame had one refresh
+ * less to be ready in. With 2 the picture is drawn before it is queued and that wait covers it, as in the port the layer comes from. */
+#if defined(SSBU_PS5) && defined(PS5_FRAME_GEN)
+#define FRAME_INDEX_DEFAULT 2
+#else
+#define FRAME_INDEX_DEFAULT 1
+#endif
+
 static int frame_index_shift(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("SSBU_FRAME_INDEX");
-        int n = e && *e ? atoi(e) : 1;
-        if (n < 0 || n > 2) n = 1;
+        int n = e && *e ? atoi(e) : FRAME_INDEX_DEFAULT;
+        if (n < 0 || n > 2) n = FRAME_INDEX_DEFAULT;
         v = 2 - n;   /* (how far the count is moved back: the game adds 2) */
-        if (v) fprintf(stderr, "[latency] frame index: %d behind (the game's own: 2)\n", n);
+        if (v || FRAME_INDEX_DEFAULT == 2) fprintf(stderr, "[latency] frame index: %d behind (the game's own: 2)\n", n);
     }
     return v;
 }

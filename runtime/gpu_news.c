@@ -614,6 +614,8 @@ int news_open_url(const char *url) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return 1;
+#elif defined(__ORBIS__)
+    return 0;   /* (a console starts no other program) */
 #else
     char cmd[400];
 #ifdef __APPLE__

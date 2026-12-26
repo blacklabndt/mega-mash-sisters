@@ -109,13 +109,50 @@ static BOOL CALLBACK init(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     return TRUE;
 }
 
+#if defined SSBU_PS5 && !defined PS5_NO_BUG68A
+#define BUG68A 1
+#endif
+#ifdef BUG68A
+/* BUG68A: guest memory that handles held before their numbers were reused. The renderer may still keep what it made from
+ * it, so gpu_memory_overlaps goes on knowing it. Added to with the lock held, read without: ranges only ever grow. */
+static struct { u64 lo, hi; } held68[1024];
+static u32 nheld68;
+static void held68_add(u64 addr, u64 size) {
+    if (!addr || !size) return;
+    u64 lo = addr, hi = addr + size, best = ~0ull;
+    u32 n = nheld68, near = 0;
+    for (u32 i = 0; i < n; i++) {
+        u64 gap = lo > held68[i].hi ? lo - held68[i].hi : held68[i].lo > hi ? held68[i].lo - hi : 0;
+        if (gap < best) { best = gap; near = i; }
+        if (!gap) break;
+    }
+    if (best > 0x100000 && n < 1024) {   /* (within 1 MB of a known one: joined to it) */
+        held68[n].lo = lo; held68[n].hi = hi;
+        __atomic_store_n(&nheld68, n + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (lo < held68[near].lo) __atomic_store_n(&held68[near].lo, lo, __ATOMIC_RELEASE);   /* (table full: the nearest, over the gap) */
+    if (hi > held68[near].hi) __atomic_store_n(&held68[near].hi, hi, __ATOMIC_RELEASE);
+}
+static int held68_overlaps(u64 addr, u64 size) {
+    u32 n = __atomic_load_n(&nheld68, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < n; i++)
+        if (__atomic_load_n(&held68[i].lo, __ATOMIC_ACQUIRE) < addr + size && addr < __atomic_load_n(&held68[i].hi, __ATOMIC_ACQUIRE)) return 1;
+    return 0;
+}
+#endif
+
 /* Does guest memory [addr, addr + size) hold any nvmap allocation - memory the GPU (thread) may
  * read? (The game frees ordinary heap pages mid-match too.) */
 static int gpu_memory_overlaps(u64 addr, u64 size) {
     u32 n = next_handle < NVMAP_MAX ? next_handle : NVMAP_MAX;
     for (u32 h = 1; h < n; h++)
         if (gpu_maps[h].addr && gpu_maps[h].size && gpu_maps[h].addr < addr + size && addr < gpu_maps[h].addr + gpu_maps[h].size) return 1;
+#ifdef BUG68A
+    return held68_overlaps(addr, size);
+#else
     return 0;
+#endif
 }
 
 /* The kernel is about to decommit guest memory [addr, addr + size). If the GPU may read it,
@@ -383,6 +420,9 @@ static u32 nvmap_new_handle(void) {
         if (!told++) fprintf(stderr, "nvdrv: all %u nvmap handles used once: reusing the %u the game has freed\n",
                              limit - 1, nvmap_nfreed);
         for (u32 i = 0; i < nvmap_nfreed; i++) {
+#ifdef BUG68A
+            held68_add(gpu_maps[nvmap_freed[i]].addr, gpu_maps[nvmap_freed[i]].size);
+#endif
             gpu_maps[nvmap_freed[i]] = (NvMap){0};
             nvmap_spare[nvmap_nspare++] = nvmap_freed[i];
         }
@@ -523,7 +563,7 @@ static u32 host1x(u32 fd, u32 group, u32 nr, u64 a, u32 request) {
     return NV_OK;
 }
 
-static u32 ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 out_size) {
+static u32 dispatch_ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 out_size) {
     u32 group = (request >> 8) & 0xFF, nr = request & 0xFF, r;
     if (fd >= 256 || !files[fd].kind) return NV_BAD_PARAMETER;
     EnterCriticalSection(&lock);
@@ -539,6 +579,23 @@ static u32 ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 o
     LeaveCriticalSection(&lock);
     if (rt_trace) fprintf(stderr, "[nvdrv] fd %u ioctl %#010x -> %u\n", fd, request, r);
     return r;
+}
+
+static u32 ioctl(u32 fd, u32 request, u64 a, u64 in, u64 in_size, u64 out, u64 out_size) {
+#ifdef SSBU_TRACE_HLE_ENTRY
+    extern int rt_match_trace_active(void);
+    static unsigned sequence;
+    unsigned id = 0;
+    if (rt_match_trace_active()) {
+        id = __atomic_add_fetch(&sequence, 1, __ATOMIC_RELAXED);
+        rt_nro_event("graphics-begin", "", "", ((u64)id << 32) | request);
+    }
+#endif
+    u32 result = dispatch_ioctl(fd, request, a, in, in_size, out, out_size);
+#ifdef SSBU_TRACE_HLE_ENTRY
+    if (id) rt_nro_event("graphics-end", "", "", ((u64)id << 32) | result);
+#endif
+    return result;
 }
 
 /* ---- the driver's OS layer ------------------------------------------------------- */

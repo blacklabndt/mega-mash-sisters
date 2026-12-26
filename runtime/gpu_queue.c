@@ -38,6 +38,15 @@ static Job jobs[JOBS];
 static u64 queued, done;   /* submissions so far: queued, and run (jobs[n % JOBS] is number n) */
 static SRWLOCK lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE work = CONDITION_VARIABLE_INIT, progress = CONDITION_VARIABLE_INIT;
+#ifdef PS5_FRAME_GEN
+#include "ps5/frame_gen.h"
+/* (read without the lock, by the vsync thread and inside the renderer's lock) */
+static u64 running;   /* the submission being run, counted from 1; 0: none */
+static u64 submitted_at[JOBS];   /* (the trace) */
+u64 ac24_submit(void) { return __atomic_load_n(&queued, __ATOMIC_ACQUIRE); }
+u64 ac24_retire(void) { return __atomic_load_n(&done, __ATOMIC_ACQUIRE); }
+u64 ac24_running(void) { return __atomic_load_n(&running, __ATOMIC_ACQUIRE); }
+#endif
 static int enabled = -1;   /* -1 not decided yet */
 static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
 extern u64 gpu_stat_draws;   /* (gpu.c) */
@@ -63,7 +72,11 @@ static void rbw_publish(void) {
 extern int rb_on;   /* (hle_rb_core.c: rollback netplay or run-ahead, fixed at boot) */
 /* The same writes byte for byte (gpu_rb_bytes_*): what a save that does not wait for the GPU puts into its state once
  * the work queued before it has run (gpu_queue_after). Read only on the GPU thread, or with it idle. */
+#ifdef SSBU_PS5
+#define RBB 1   /* (no rollback here: rb_on is a stand-in that stays 0 and nothing reads the log; 12 MB of the program's load size) */
+#else
 #define RBB 1048576
+#endif
 static u64 rbb_g[RBB];
 static volatile u64 rbb_n;
 static u32 rbb_len[RBB];
@@ -143,6 +156,8 @@ int gpu_rb_written_at(u64 i, u64 *lo, u64 *hi) {
     return 1;
 }
 
+HANDLE gpu_thread_handle;   /* (freeze reports: its stack) */
+
 static DWORD WINAPI gpu_thread(LPVOID unused) {
     (void)unused;
     SetThreadDescription(GetCurrentThread(), L"gpu");
@@ -153,6 +168,9 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         while (done == queued) SleepConditionVariableSRW(&work, &lock, INFINITE, 0);
         Job *j = &jobs[done % JOBS];
         u64 number = done;
+#ifdef PS5_FRAME_GEN
+        __atomic_store_n(&running, number + 1, __ATOMIC_RELEASE);
+#endif
         ReleaseSRWLockExclusive(&lock);
         {   void interp_probe_job_done(u64 jobs_done);   /* (SSBU_INTERP_PROBE: the pictures whose submissions have all run) */
             interp_probe_job_done(number);
@@ -162,7 +180,13 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         gpu_job_hidden = j->hide;
         gpu_lat_job_tick = j->tick;   /* (SSBU_LAT_TRACE: the logic frame it was submitted in, gpu.c) */
         if (j->hide) gpu_hidden_since_present = 1;
+#ifdef PS5_FRAME_GEN
+        start42((unsigned)number + 1, submitted_at[number % JOBS], clock42());
+#endif
         gpu_submit(j->channel, j->entries, j->count);   /* (the job stays put until `done` passes it) */
+#ifdef PS5_FRAME_GEN
+        end42();
+#endif
         gpu_job_hidden = 0;
         rbw_publish();   /* (before `done` passes it: a save that waited for this submission finds its writes) */
         gpu_q_busy_ms[j->fast] += (double)(rt_now_ns() - q0) / 1e6; gpu_q_jobs[j->fast]++;
@@ -183,6 +207,9 @@ static DWORD WINAPI gpu_thread(LPVOID unused) {
         LARGE_INTEGER done_at; QueryPerformanceCounter(&done_at);
         done_qpc[done % JOBS] = (i64)done_at.QuadPart;
         done++;
+#ifdef PS5_FRAME_GEN
+        __atomic_store_n(&running, 0, __ATOMIC_RELEASE);
+#endif
         WakeAllConditionVariable(&progress);
         ReleaseSRWLockExclusive(&lock);
     }
@@ -195,7 +222,7 @@ static BOOL CALLBACK start(PINIT_ONCE o, PVOID p, PVOID *ctx) {
     count_draws = input_seq_on();
     if (enabled) {
         HANDLE t = CreateThread(NULL, 0, gpu_thread, NULL, 0, NULL);
-        if (t) CloseHandle(t);
+        if (t) gpu_thread_handle = t;   /* (kept open) */
         else enabled = 0;
     }
     fprintf(stderr, "[gpu] %s\n", enabled ? "submissions run on the GPU thread" : "submissions run in the submitting thread (SSBU_GPU_THREAD=0)");
@@ -221,6 +248,9 @@ void gpu_queue_submit(u32 channel, const u64 *entries, u32 count, u32 syncpoint,
     j->entries = count <= INLINE ? j->inline_entries : malloc(sizeof *entries * count);
     if (!j->entries) { j->entries = j->inline_entries; j->count = count = 0; }
     memcpy(j->entries, entries, sizeof *entries * count);   /* (the driver reuses its array) */
+#ifdef PS5_FRAME_GEN
+    submitted_at[queued % JOBS] = clock42();
+#endif
     queued++;
     WakeConditionVariable(&work);
     ReleaseSRWLockExclusive(&lock);

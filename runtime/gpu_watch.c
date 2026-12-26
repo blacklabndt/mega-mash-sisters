@@ -28,24 +28,24 @@ static void watch_take_locked(u64 lo, u64 hi) {
     u64 t0 = rt_now_ns();
     watch_prof_n[watch_who][0]++;
     /* (asking is cheap, resetting is not - even where nothing was written: so ask first) */
-    UINT q = kernel_write_watch(WATCH_RENDERER, 0, (void *)lo, hi - lo, &first, &count, &granularity);
+    UINT q = kernel_write_watch(WATCH_RENDERER, 0, P(void, lo), hi - lo, &first, &count, &granularity);   /* (asked where the host has it: not at its guest address where RT_MEMBASE is not 0) */
     watch_prof_ms[watch_who][0] += (double)(rt_now_ns() - t0) / 1e6;
     if (q != 0 || !count) return;
-    for (u64 at = (u64)first; at < hi;) {
+    for (u64 at = H2G(first); at < hi;) {
         count = 65536;
         u64 t1 = rt_now_ns();
-        UINT r = kernel_write_watch(WATCH_RENDERER, WRITE_WATCH_FLAG_RESET, (void *)at, hi - at, pages, &count, &granularity);
+        UINT r = kernel_write_watch(WATCH_RENDERER, WRITE_WATCH_FLAG_RESET, P(void, at), hi - at, pages, &count, &granularity);
         watch_prof_ms[watch_who][1] += (double)(rt_now_ns() - t1) / 1e6; watch_prof_n[watch_who][1]++; watch_prof_n[watch_who][2] += count;
         if (r != 0 || !count) return;
         u64 stamp = ++watch_clock;
         for (ULONG_PTR k = 0; k < count; k++) {
-            u64 p = ((u64)pages[k] - ALIAS_BASE) >> 12;
+            u64 p = (H2G(pages[k]) - ALIAS_BASE) >> 12;
             WatchChunk **c = &watch_chunks[p / WATCH_CHUNK];
             if (!*c && !(*c = calloc(1, sizeof **c))) continue;
             (*c)->page[p % WATCH_CHUNK] = (*c)->newest = stamp;
         }
         if (count < 65536) return;
-        at = (u64)pages[count - 1] + 0x1000;
+        at = H2G(pages[count - 1]) + 0x1000;
     }
 }
 

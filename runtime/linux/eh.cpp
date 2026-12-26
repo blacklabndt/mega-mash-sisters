@@ -18,6 +18,7 @@ terminate_handler set_terminate(terminate_handler) noexcept;
 extern "C" {
 __attribute__((noreturn)) void rt_fatal(const char *fmt, ...);
 const char *rt_describe(u64 guest_addr, char *buf, size_t n);
+__attribute__((weak)) int ps4_describe_exception(char *out, size_t n);   /* (the PS4 port's crash log: its type and what()) */
 }
 
 static thread_local u64 pending_lp, pending_sp;
@@ -27,6 +28,9 @@ static void nobody_resumed() {
     if (pending_lp)
         rt_fatal("C++ exception: no recompiled frame resumes landing pad %s (sp %#llx)", rt_describe(pending_lp, name, sizeof name),
                  (unsigned long long)pending_sp);
+    char what[400];
+    if (ps4_describe_exception && ps4_describe_exception(what, sizeof what))
+        rt_fatal("a host C++ exception was not caught: %s", what);
     rt_fatal("a host C++ exception was not caught");
 }
 

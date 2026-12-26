@@ -42,6 +42,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #ifndef _WIN32   /* (Linux: windows.h is the runtime's own, for the types; the files go through POSIX) */
 #include <errno.h>
 #include <fcntl.h>
@@ -69,6 +72,7 @@ static unsigned long long clock_ms(void) {
 #endif
 
 u32 shader_size(const u8 *program, u32 max);
+u32 shader_scan_size(const u8 *program, u32 max, int *invalid);
 int shader_exact_f16(void);   /* (gpu_shader.c: SSBU_EXACT_F16, #353) */
 #define MAX_SIZE 0x40000   /* (what the renderer reads of a program at most) */
 
@@ -232,25 +236,50 @@ static int spirv_to(Program *p, int stage, u32 vs_outputs, int alpha, u64 file_h
 
 /* Sets of keys: the ones this process has seen (the same program is often packed more than
  * once), and --keys' list. */
-typedef struct KeySet { u64 *slot; u32 cap; } KeySet;
-static KeySet seen = {0, 1u << 18}, only = {0, 1u << 18}, counted = {0, 1u << 18};
-/* (a slot holds its key, 0 marks it free: key 0 is kept as another value. Not key | 1, which made
-   keys differing in bit 0 one - a pixel program's for vertex outputs 0x2 and 0x3, say - so one of
-   them was never compiled, and which one depended on how the keys were split between parts) */
+/* (serve mode's index: 0 marks a free slot, so key 0 is kept as another value) */
 static u64 slot_key(u64 key) { return key ? key : 0x9E3779B97F4A7C15ull; }
+/* Runtime captures contain the actual vertex output mask, including pairs
+ * that were not adjacent in any archive. Retain those masks for --keys. */
+typedef struct { u64 hash; u32 mask; } RequestedPixel;
+static RequestedPixel *requested;
+static size_t nrequested, requested_cap;
+static int order_pixel(const void *a, const void *b) {
+    const RequestedPixel *x = a, *y = b;
+    if (x->hash != y->hash) return x->hash < y->hash ? -1 : 1;
+    return (x->mask > y->mask) - (x->mask < y->mask);
+}
+static size_t first_pixel(u64 hash) {
+    size_t lo = 0, hi = nrequested;
+    while (lo < hi) {
+        size_t mid = lo + (hi-lo)/2;
+        if (requested[mid].hash < hash) lo = mid+1;
+        else hi = mid;
+    }
+    return lo;
+}
+typedef struct KeySet { u64 *slot; u32 cap, used; unsigned char *occupied; } KeySet;
+static KeySet seen = {0, 1u << 18}, only = {0, 1u << 18}, counted = {0, 1u << 18};   /* (each grows when half full) */
 static int add_key(KeySet *ks, u64 key) {   /* 1 if it was not there */
-    if (!ks->slot) ks->slot = calloc(ks->cap, sizeof *ks->slot);
-    u64 k = slot_key(key);
-    for (u32 i = (u32)(k * 0x9E3779B97F4A7C15ull >> 47) & (ks->cap - 1);; i = (i + 1) & (ks->cap - 1)) {
-        if (ks->slot[i] == k) return 0;
-        if (!ks->slot[i]) { ks->slot[i] = k; return 1; }
+    if (!ks->slot || ks->used >= ks->cap / 2) {
+        KeySet old = *ks;
+        if (old.slot) ks->cap *= 2;
+        ks->slot = calloc(ks->cap, sizeof *ks->slot);
+        ks->occupied = calloc(ks->cap, 1);
+        if (!ks->slot || !ks->occupied) { fprintf(stderr,"shader key allocation failed\n"); exit(1); }
+        ks->used = 0;
+        if (old.slot) for (u32 i=0;i<old.cap;i++) if (old.occupied[i]) add_key(ks,old.slot[i]);
+        free(old.slot);
+        free(old.occupied);
+    }
+    for (u32 i = (u32)((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ull >> 32) & (ks->cap - 1);; i = (i + 1) & (ks->cap - 1)) {
+        if (!ks->occupied[i]) { ks->occupied[i] = 1; ks->slot[i] = key; ks->used++; return 1; }
+        if (ks->slot[i] == key) return 0;
     }
 }
 static int has_key(const KeySet *ks, u64 key) {
-    u64 k = slot_key(key);
-    for (u32 i = (u32)(k * 0x9E3779B97F4A7C15ull >> 47) & (ks->cap - 1);; i = (i + 1) & (ks->cap - 1)) {
-        if (ks->slot[i] == k) return 1;
-        if (!ks->slot[i]) return 0;
+    for (u32 i = (u32)((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ull >> 32) & (ks->cap - 1);; i = (i + 1) & (ks->cap - 1)) {
+        if (!ks->occupied[i]) return 0;
+        if (ks->slot[i] == key) return 1;
     }
 }
 static u32 part, parts;
@@ -375,7 +404,16 @@ int main(int argc, char **argv) {
             while (k && fgets(line, sizeof line, k)) {
                 int n = sscanf(line, "%3s %llx %x", kind, &hash, &mask);
                 if (n >= 2 && !strcmp(kind, "vs")) add_key(&only, hash * 3);
-                else if (n == 3 && !strcmp(kind, "ps")) add_key(&only, hash * 5 ^ mask);
+                else if (n == 3 && !strcmp(kind, "ps")) {
+                    if (add_key(&only, hash * 5 ^ mask)) {
+                        if (nrequested == requested_cap) {
+                            requested_cap = requested_cap ? 2*requested_cap : 256;
+                            requested = realloc(requested, requested_cap * sizeof *requested);
+                            if (!requested) return 1;
+                        }
+                        requested[nrequested++] = (RequestedPixel){hash,mask};
+                    }
+                }
             }
             if (k) fclose(k);
             if (!only.slot) add_key(&only, 0);   /* (an empty list: nothing) */
@@ -392,21 +430,39 @@ int main(int argc, char **argv) {
 #else
     if (spirv) fprintf(stderr, "--spirv: glslang's library is made for Windows only: no SPIR-V is made\n");
 #endif
+    if (nrequested) qsort(requested,nrequested,sizeof *requested,order_pixel);
     FILE *f = fopen(argv[1], "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }
     _fseeki64(f, 0, SEEK_END);
     long long n = _ftelli64(f);
     _fseeki64(f, 0, SEEK_SET);
+    if (n < 8) { fclose(f); fprintf(stderr, "truncated shader pack\n"); return 1; }
+#ifdef _WIN32
+    /* Workers read the same immutable pack. A shared read-only view avoids a private copy per worker. */
+    HANDLE mapping = CreateFileMappingW((HANDLE)_get_osfhandle(_fileno(f)), NULL, PAGE_READONLY, 0, 0, NULL);
+    const u8 *pack = mapping ? MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) : NULL;
+    if (mapping) CloseHandle(mapping);
+#else
     u8 *pack = malloc((size_t)n);
-    if (!pack || fread(pack, 1, (size_t)n, f) != (size_t)n || memcmp(pack, "SAOT", 4)) { fprintf(stderr, "bad pack\n"); return 1; }
+    if (pack && fread(pack, 1, (size_t)n, f) != (size_t)n) { free(pack); pack = NULL; }
+#endif
     fclose(f);
+    if (!pack || memcmp(pack, "SAOT", 4)) { fprintf(stderr, "bad shader pack\n"); return 1; }
     u32 total;
     memcpy(&total, pack + 4, 4);
+    if (total > (size_t)(n-8)/12) { fprintf(stderr, "invalid shader count\n"); return 1; }
     Program *prog = calloc(total, sizeof *prog);
+    if (!prog && total) return 1;
+    const u8 *end = pack + n;
     const u8 *q = pack + 8;
     for (u32 i = 0; i < total; i++) {
         u32 w[3];
+        if (end-q < 12) { fprintf(stderr,"truncated record %u\n",i); return 1; }
         memcpy(w, q, 12);
+        if (w[0] > 1 || w[1] > 0x40000 || 12ull + 4ull*w[2] + w[1] > (size_t)(end-q)) {
+            fprintf(stderr,"invalid shader record %u\n",i);
+            return 1;
+        }
         prog[i].stage = w[0] ? SHADER_PIXEL : SHADER_VERTEX;
         prog[i].length = w[1];
         prog[i].npairs = w[2];
@@ -423,7 +479,13 @@ int main(int argc, char **argv) {
         Program *p = &prog[i];
         if (p->stage != SHADER_VERTEX || p->length <= 0x50) continue;
         if (setjmp(on_fatal)) { count.translate_failed += part == 0; continue; }   /* (every part translates them: counted once) */
-        p->size = shader_size(p->bytes, p->length);
+        int invalid = 0;
+        p->size = shader_scan_size(p->bytes, p->length, &invalid);
+        if (invalid) {
+            fprintf(stderr,"quarantined candidate %u: no terminator and malformed scheduling words\n",i);
+            p->size = 0;
+            continue;
+        }
         if (p->size <= 0x50 || p->size >= MAX_SIZE) continue;   /* (no end found: not a program) */
         p->hash = shader_cache_hash(shader_program_hash(p->bytes, p->size), p->bytes, p->size, SHADER_VERTEX);
         char *hlsl = translate(p, 0, &info);
@@ -441,9 +503,24 @@ int main(int argc, char **argv) {
         Program *p = &prog[i];
         if (p->stage != SHADER_PIXEL || p->length <= 0x50) continue;
         if (setjmp(on_fatal)) { count.translate_failed += part == 0; continue; }
-        p->size = shader_size(p->bytes, p->length);
-        if (p->size <= 0x50 || p->size >= MAX_SIZE) continue;   /* (no end found: not a program) */
+        int invalid = 0;
+        p->size = shader_scan_size(p->bytes, p->length, &invalid);
+        if (invalid) {
+            fprintf(stderr,"quarantined candidate %u: no terminator and malformed scheduling words\n",i);
+            p->size = 0;
+            continue;
+        }
+        if (p->size <= 0x50 || p->size >= MAX_SIZE) { p->size = 0; continue; }   /* (no end found: not a program; the loop below goes by the size) */
         p->hash = shader_cache_hash(shader_program_hash(p->bytes, p->size), p->bytes, p->size, SHADER_PIXEL);
+        if (only.slot) {
+            size_t begin = first_pixel(p->hash);
+            if (begin == nrequested || requested[begin].hash != p->hash) { p->size = 0; continue; }
+            for (size_t j=begin; j<nrequested && requested[j].hash==p->hash; j++) {
+                p->nmasks++;
+                progress_of += to_count(p->hash * 5 ^ requested[j].mask);
+            }
+            continue;
+        }
         p->nmasks = pixel_masks(p, prog, total);
         if (!p->nmasks) {   /* no vertex program known: what it reads */
             char *probe = translate(p, 0xFFFFFFFFu, &info);
@@ -479,28 +556,35 @@ int main(int argc, char **argv) {
             continue;
         }
         if (p->stage != SHADER_PIXEL || p->size <= 0x50) continue;
+        size_t begin = only.slot ? first_pixel(p->hash) : 0;   /* (--keys: the listed masks, which may be more than 16) */
         for (u32 m = 0; m < p->nmasks; m++) {
-            if (!first_time(p->hash * 5 ^ p->masks[m])) continue;
+            u32 selected = only.slot ? requested[begin+m].mask : p->masks[m];
+            if (!first_time(p->hash * 5 ^ selected)) continue;
             progress();
             count.keys++;
             snprintf(name, sizeof name, "ps_%016llx", (unsigned long long)p->hash);
-            shader_cache_file(path, sizeof path, dir, SHADER_PIXEL, p->hash, p->masks[m], 0);
-            if (dry) { printf("ps %016llx %08x %u\n", (unsigned long long)p->hash, p->masks[m], p->size); continue; }
+            shader_cache_file(path, sizeof path, dir, SHADER_PIXEL, p->hash, selected, 0);
+            if (dry) { printf("ps %016llx %08x %u\n", (unsigned long long)p->hash, selected, p->size); continue; }
             int made = 1;
             if (exists(path)) made = 0;
             else {
-                char *hlsl = translate(p, p->masks[m], &info);
+                char *hlsl = translate(p, selected, &info);
                 if (!hlsl) { count.translate_failed++; continue; }
                 int ok = info.ntables ? (count.tables++, 0) : compile_to(hlsl, name, SHADER_PIXEL, path);
                 free(hlsl);
                 if (!ok) continue;
             }
-            if (spirv_to(p, SHADER_PIXEL, p->masks[m], 0, p->hash, name, dir) <= SPV_EXISTING && !made) count.existing++;
+            if (spirv_to(p, SHADER_PIXEL, selected, 0, p->hash, name, dir) <= SPV_EXISTING && !made) count.existing++;
         }
     }
     fprintf(stderr, "progress %u %u\n", progress_done, progress_of);
     if (spirv_on) fprintf(stderr, "spirv: %u made, %u failures\n", count.spirv, count.spirv_failed);
     fprintf(stderr, "part %u/%u: %u keys; %u compiled, %u already cached, %u with jump tables (left out), %u fxc failures, %u not translated\n",
             part, parts, count.keys, count.compiled, count.existing, count.tables, count.failed, count.translate_failed);
+#ifdef _WIN32
+    UnmapViewOfFile(pack);
+#else
+    free(pack);
+#endif
     return 0;
 }

@@ -1,0 +1,49 @@
+# Copy this file to rebuild5.toml and fill in your own paths. Paths go between single quotes: 'E:\Games\base.nsp'
+# A path that does not start with a drive letter is taken from the folder of this file.
+# Nothing is ever written to your game files, your keys or the tool folders.
+
+[game]                                      # your own copy of the game
+game_base = 'E:\my-game\base.nsp'           # the base game
+game_update = 'E:\my-game\update-13.0.5.nsp'
+# game_dlc = 'E:\my-game\dlc'               # the folder with the DLC packages; leave it out if you have none
+keys = 'E:\my-game\keys'                    # from your own console; read in place, never copied and never shown
+firmware = 'E:\my-game\firmware'            # for the fonts
+
+[folders]
+work = 'E:\rebuild5\work'                   # about 60 GB. Put work and output on the same drive: big files are then not stored twice
+output = 'E:\rebuild5\output'               # the finished application folder
+
+[port]                                      # the port's source, GPL-3.0-or-later
+port_source = 'E:\rebuild5\port'            # a git repository on this PC ...
+# port_url = 'https://...'                  # ... or the address of the public one; it is fetched once
+port_commit = ''                            # the full 40-digit id that belongs to this version of the tool
+
+[tools]
+deps = 'E:\rebuild5\deps'                   # the compiler (LLVM 18.1.8), the PS5 SDK, PS5_Vulkan and the Vulkan driver
+base_tree = 'E:\rebuild5\base'              # DXVK, vkd3d, the codecs and their build scripts
+fsr_sdk = 'E:\rebuild5\amd-fsr31-sdk'       # AMD FidelityFX SDK 1.1.4; only for variant 4k120
+# dxvk = 'E:\...'                           # only if it is not base_tree\dxvk
+# vkd3d = 'E:\...'                          # only if it is not base_tree\shader-compiler\vkd3d-2.1
+# python = 'E:\...\python.exe'              # with the module Pillow; otherwise the Python that runs this tool
+# git = 'E:\...\git.exe'                    # otherwise the git that Windows finds
+# pwsh = 'E:\...\pwsh.exe'                  # PowerShell 7; only for libraries = 'build'
+# game_python = 'E:\...\python.exe'         # with the module pycryptodomex, for the game files; otherwise python has to have it
+# vcvars = 'E:\...\vcvars64.bat'            # Microsoft's Build Tools, for the shader tools; otherwise they are looked for
+# clang_cl = 'E:\...\clang-cl.exe'          # with vcvars: one extra test of that compiler while the game is unpacked
+
+[options]
+verify_inputs = true                        # false skips reading the whole game files once to see whether they are damaged
+variant = '1080'                            # '1080': 1920x1080 at 60 Hz. '4k120': 3840x2160 at 120 Hz, with frame generation and Native AA in the menu
+jobs = 4                                    # how many files are compiled at once
+dry_run = false                             # true: only say what would be done
+libraries = 'ready'                         # 'build' compiles DXVK, vkd3d, the codecs and FSR from their sources
+title_id = 'PPSA99289'                      # PPSA and five digits. No other title on the console may have the same
+title_name = 'OpenSmash 13.0.5 boot test'   # what the home screen shows, up to 40 letters, digits, spaces, '.', '_' or '-'
+# icon = 'E:\my-picture.png'                # your own picture, a PNG of 512 by 512 pixels
+data_folder = '/data/SSBU-OS5'              # where the game keeps saves, settings and logs on the console
+
+package = false                             # true: also make one installable .pkg file. It holds the game: never share it
+# package_tool = 'E:\rebuild5\package\package.py'
+# package_keys = 'E:\...'                   # only if the package maker shall read its values from another file
+package_full = true                         # false leaves the game's data out; such a package does not start by itself
+package_keep_free = 10                      # GB that must stay free on the drive

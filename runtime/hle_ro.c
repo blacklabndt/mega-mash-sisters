@@ -58,9 +58,15 @@ void skyline_mods_gate(const char *what);   /* (hle_skyline.c) */
 void ro_load_module_native(Cpu *c) {
     skyline_mods_gate("a module load");
     u64 module = c->x[0], image = c->x[1], buffer = c->x[2];
-    if (*P(u32, image + 0x10) != 0x304F524E) { c->x[0] = RESULT(22, 4); return; }   /* not "NRO0" */
+    if (*P(u32, image + 0x10) != 0x304F524E) {
+        rt_nro_event("bad-image", "", "", image);
+        c->x[0] = RESULT(22, 4);
+        return;
+    }
     u64 base = rt_load_nro(c, image);
     if (!base) {
+        rt_nro_event("harvest-fallback", "", "", image);
+        if (getenv("SSBU_NRO_TRACE")) rt_fatal("cannot count an unbound module in a reference run");
         harvest(image);
         base = image;
     }
@@ -70,6 +76,7 @@ void ro_load_module_native(Cpu *c) {
 }
 
 HLE(_ZN2nn2ro12UnloadModuleEPNS0_6ModuleE) {   /* the code stays mapped: nothing reuses the address */
+    rt_nro_event("unload-request", "", "", P(Module, c->x[0])->object);
     P(Module, c->x[0])->state = 0;
     c->x[0] = 0;
 }
