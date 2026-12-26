@@ -7,8 +7,9 @@ PC release, and that project's own README follows below, unchanged.**
 
 OpenSmash-Ultimate turns your own copy of *Super Smash Bros. Ultimate* (version 13.0.5) into a native program. This repository has its whole
 source with the changes for the PS5 on top. There is no download of this port: the downloads, website, Discord and bug form in the lower README
-belong to OpenSmash-Ultimate and know nothing of the port. The CI workflows it lists (`.github/workflows/`) and its bug form are left out
-here, so the few tests that read those files fail.
+belong to OpenSmash-Ultimate and know nothing of the port. Of the CI workflows it lists, only the check for game data runs here; its PC builds,
+releases and bug form are left out, so the few tests that read those files fail. Two workflows of the port's own check that nothing private is
+committed and run the rebuild tool's tests.
 
 **This repository contains no game.** No game code, pictures, sounds, shaders, saves, keys or firmware are in it, and none may be added: not in
 a commit, an issue, a pull request or a release. You need your own copy of the game, your own keys and your own firmware. Everything that a build
@@ -18,9 +19,9 @@ You also need a console that runs homebrew. This project does not help with that
 
 ## What the port adds
 
-- the game on the PS5 with Direct3D 11 through DXVK and the RADV driver, at 1920x1080 and 60 Hz
-- a second variant at 3840x2160 and 120 Hz, with frame generation and Native AA (AMD FSR 3.1) as choices in the settings menu
-- FSR 1 upscaling, and a settings menu for the controller
+- the game on the PS5 with Direct3D 11 through DXVK and the RADV driver, as one build: up to 3840x2160 and 120 Hz
+- resolution, FSR 1 upscaling, frame generation and Native AA (AMD FSR 3.1) as choices in the settings menu, kept between starts
+- a settings menu for the controller
 - DualSense controllers, with motion; controllers that go away and come back; the console's own keyboard
 - shaders made ahead on the PC, and prepared at the first start and while a match loads
 

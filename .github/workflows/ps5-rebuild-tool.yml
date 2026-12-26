@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The rebuild tool's own tests. They need no game files: the tool's files compile, it lists its stages, and the
+# window's tests run against a stand-in tool. On Windows, as the tool itself.
+name: PS5 port - rebuild tool
+
+on:
+  push:
+    branches: [main]
+    paths: ['tools/rebuild5/**', '.github/workflows/ps5-rebuild-tool.yml']
+  pull_request:
+    paths: ['tools/rebuild5/**', '.github/workflows/ps5-rebuild-tool.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: The tool's files compile
+        run: python -B -c "import pathlib, sys; [compile(p.read_text(encoding='utf-8'), str(p), 'exec') for p in pathlib.Path('tools/rebuild5').rglob('*.py')]"
+
+      - name: The tool lists its stages
+        run: python -B tools/rebuild5/rebuild5.py list
+
+      - name: The window's tests
+        run: python -B -m unittest discover -s tools/rebuild5/gui/tests

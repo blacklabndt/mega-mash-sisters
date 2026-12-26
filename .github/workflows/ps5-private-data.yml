@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Nothing private goes into the repository: no place on somebody's computer, no user name, no e-mail address, no key,
+# nothing made from the game. Looks at the port's own folders (tools/rebuild5/tools/prepublish_scan.py says exactly
+# what it looks for; it prints file, line and kind of a finding, never the text).
+name: PS5 port - nothing private
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The port's folders hold nothing private
+        run: python3 -B tools/rebuild5/tools/prepublish_scan.py --no-names runtime/ps5 runtime/ps4 tools/ps5 tools/ps4 docs/ps5
